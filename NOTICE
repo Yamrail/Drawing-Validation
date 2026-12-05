@@ -1,0 +1,51 @@
+YamRail/Drawing-Validation
+Copyright (C) 2026 Takehiro Otsu / YamRail
+
+This project is licensed under the GNU Affero General Public License v3.0 or later
+(SPDX-License-Identifier: AGPL-3.0-or-later). See LICENSE for the full legal text.
+
+Non-Authority Notice (yr.binding/1):
+- This software is a deterministic pre-parser ingestion validator and fail-closed
+  quarantine gate for CAD DXF files (MC0.0 through AC1032 and Binary DXF).
+- It is NOT a CAD authoring tool, NOT a substitute for a licensed Professional
+  Engineer (PE), and NOT a substitute for vendor security patches (e.g., Autodesk
+  AutoCAD security advisories).
+- Every JSON receipt emitted by this tool carries:
+    authority_effect = "NONE"
+    canonical_effect = "NONE"
+    human_gate = "NOT_EXECUTED"
+    external_effect_allowed = false
+
+Third-Party Data Notice:
+- No third-party proprietary CAD binaries (.dxf, .dwg, .jww, .pdf, .png) are
+  redistributed in this repository.
+
+Upstream Attribution:
+The Gate 3 adapter contracts (python/sieve_gate.py, rust/dxf-gate/src/gate.rs) are
+derived from the following upstream open-source project.
+
+1. BaratiLab / mechanical-engineering-skills
+================================================================================
+- Repository: https://github.com/BaratiLab/mechanical-engineering-skills
+- Pinned Commit: 119b1a946e2ea43784f5d045057b59757a1a7dd1
+- License: MIT License
+
+Copyright (c) 2026 Amir Barati Farimani
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

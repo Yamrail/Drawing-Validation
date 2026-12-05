@@ -1,0 +1,13 @@
+target/
+__pycache__/
+*.pyc
+*.exe
+*.dxf
+*.dwg
+*.jww
+*.zip
+*.pdf
+*.png
+raw_ref_dxf/
+raw_corpus/
+local_plots/
