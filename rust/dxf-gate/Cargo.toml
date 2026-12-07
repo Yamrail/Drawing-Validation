@@ -3,7 +3,7 @@ name = "dxf-gate"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "YamRail / SIEVE Rust Edition single-binary SLM Capability Extension Unit (3-stage serial gate + deterministic lightweight solvers)"
+description = "YamRail / SIEVE Rust edition single-binary DXF quarantine gate (3-stage serial gate + deterministic lightweight solvers)"
 
 [[bin]]
 name = "dxf-gate"

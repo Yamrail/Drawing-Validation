@@ -1,6 +1,10 @@
 //! Gate 2 (Pravda Screen v0.5 HOLD lock) + Gate 3 (`sieve.gate.v1` egress gate).
-//! 100% Golden Parity with Python `python/sieve_gate.py` (commit eff6b43).
+//! Behavioural parity with the Python reference `python/sieve_gate.py`.
 
+use crate::pathguard::{
+    hostile_reason, paths_alias, read_capped, write_atomic, MAX_ARTIFACT_BYTES, MAX_INPUT_BYTES,
+    MAX_RECEIPT_BYTES,
+};
 use crate::process_job::run_subprocess_isolated;
 use crate::strict_json::{
     redact_key_id, redact_reasons, scan_bytes_for_leaks, scan_json_value_for_leaks,
@@ -8,7 +12,6 @@ use crate::strict_json::{
 };
 use chrono::Utc;
 use serde_json::{json, Map, Value};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -54,30 +57,25 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn same_path_or_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
-        return ca == cb;
-    }
-    false
-}
-
 fn atomic_write_json(target: &Path, val: &Value) -> Result<(), String> {
     let rendered = serde_json::to_string_pretty(val)
         .map_err(|e| format!("JSON serialize failed: {}", e))?
         + "\n";
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
-    }
-    let tmp = PathBuf::from(format!("{}.tmp", target.display()));
-    fs::write(&tmp, rendered.as_bytes()).map_err(|e| format!("write tmp failed: {}", e))?;
-    if let Err(e) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("atomic rename failed: {}", e));
-    }
-    Ok(())
+    write_atomic(target, rendered.as_bytes())
+}
+
+/// Receipt / control file: regular file, bounded size.
+fn read_receipt(p: &Path) -> Option<Vec<u8>> {
+    read_capped(p, MAX_RECEIPT_BYTES).ok()
+}
+
+fn is_blank(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+}
+
+/// Trim exactly the ASCII whitespace set shared with the Python reference.
+fn ascii_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{0b}' | '\u{0c}'))
 }
 
 /// DEF-B02: Bind Gate 1 + Gate 2 + Gate 3 (verdict & artifact hashes) into chain_sha256.
@@ -177,7 +175,7 @@ fn check_cross_field_consistency(
                 reasons.push(format!("Field '{}' must be a string", field));
                 return Some("REJECT");
             };
-            let up = s.trim().to_ascii_uppercase();
+            let up = ascii_trim(s).to_ascii_uppercase();
             if up != "ACCEPT" && up != "PASS" {
                 checks.push(json!({"name": format!("consistent_{}", field), "threshold": "PASS|ACCEPT", "measured": up, "passed": false}));
                 if up == "OUT_OF_SCOPE" {
@@ -242,7 +240,7 @@ fn evaluate_adapter(
                 return ("OUT_OF_SCOPE", checks, vb_ok, reasons);
             }
             let raw_v = payload.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
-            let up = raw_v.trim().to_ascii_uppercase();
+            let up = ascii_trim(raw_v).to_ascii_uppercase();
             let v_ok = up == "ACCEPT";
             checks.push(json!({"name": "cfd_validate_verdict", "threshold": "ACCEPT", "measured": up, "passed": v_ok}));
             if !v_ok {
@@ -271,8 +269,13 @@ fn evaluate_adapter(
         }
         "cadsmith-text-to-cad" => {
             let is_valid = payload.get("is_valid").and_then(|v| v.as_bool()) == Some(true);
-            let n_solids = payload.get("n_solids").and_then(|v| v.as_i64());
-            let solids_ok = matches!(n_solids, Some(n) if n >= 1);
+            let solids_ok = match payload.get("n_solids") {
+                Some(Value::Number(n)) => match n.as_i64() {
+                    Some(v) => v >= 1,
+                    None => n.as_u64().is_some(),
+                },
+                _ => false,
+            };
             let hard_fail_ok = payload.get("hard_fail").and_then(|v| v.as_bool()) == Some(false);
             let passed_ok = payload.get("passed").and_then(|v| v.as_bool()) == Some(true);
             checks.push(json!({"name": "ocp_is_valid", "threshold": true, "measured": payload.get("is_valid").cloned().unwrap_or(Value::Null), "passed": is_valid}));
@@ -331,15 +334,20 @@ fn inspect_dep_obj(obj: &Value, label: &str, taint_reasons: &mut Vec<String>) {
             }
         }
     }
-    if let Some(v) = m.get("verdict").and_then(|x| x.as_str()) {
-        let up = v.to_ascii_uppercase();
-        if up != "ACCEPT" && up != "PASS" {
-            taint_reasons.push(format!("{}: upstream verdict={}", label, v));
+    if let Some(v) = m.get("verdict") {
+        match v.as_str() {
+            Some(sv) => {
+                let up = sv.to_ascii_uppercase();
+                if up != "ACCEPT" && up != "PASS" {
+                    taint_reasons.push(format!("{}: upstream verdict={}", label, sv));
+                }
+            }
+            None => taint_reasons.push(format!("{}: upstream verdict is not a string", label)),
         }
     }
-    if let Some(ec) = m.get("exit_code").and_then(|x| x.as_i64()) {
-        if ec != 0 {
-            taint_reasons.push(format!("{}: upstream exit_code={}", label, ec));
+    if let Some(ec) = m.get("exit_code") {
+        if ec.as_i64() != Some(0) {
+            taint_reasons.push(format!("{}: upstream exit_code is not integer 0", label));
         }
     }
 }
@@ -348,8 +356,7 @@ fn check_chain_taint(parent_receipts: &[PathBuf], payload: &Map<String, Value>) 
     let mut taint_reasons = Vec::new();
     for pr in parent_receipts {
         let name = pr.file_name().and_then(|s| s.to_str()).unwrap_or("parent");
-        match fs::read(pr)
-            .ok()
+        match read_receipt(pr)
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|s| strict_parse_json(&s).ok())
         {
@@ -369,6 +376,35 @@ fn check_chain_taint(parent_receipts: &[PathBuf], payload: &Map<String, Value>) 
         }
     }
     taint_reasons
+}
+
+fn is_windows_shell_script(cmd0: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let lower = cmd0.to_ascii_lowercase();
+        lower.ends_with(".bat") || lower.ends_with(".cmd")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd0;
+        false
+    }
+}
+
+/// Replace the verdict of an assembled envelope and rebind the hash chain to it.
+fn escalate(env: &mut Value, verdict: &str, exit_code: i32, rule: &str, retryable: bool) {
+    env["verdict"] = json!(verdict);
+    env["exit_code"] = json!(exit_code);
+    env["violated_rule"] = json!(rule);
+    env["retryable"] = json!(retryable);
+    let artifacts = env
+        .get("evidence_artifacts")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(chain) = env.get_mut("gate_chain").and_then(|v| v.as_object_mut()) {
+        bind_chain(chain, verdict, exit_code, &artifacts);
+    }
 }
 
 pub fn run_gate_cli(args: GateArgs) -> i32 {
@@ -396,15 +432,17 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
     protected.extend(args.parent_receipts.iter().cloned());
 
     let mut collision_detected = false;
+    let mut hostile_out: Option<&'static str> = None;
+    let mut write_failed: Option<String> = None;
     let mut write_out_allowed = args.json_out.is_some();
     if let Some(ref out_p) = args.json_out {
-        let tmp_p = PathBuf::from(format!("{}.tmp", out_p.display()));
-        for ep in &protected {
-            if same_path_or_file(ep, out_p) || same_path_or_file(ep, &tmp_p) {
-                collision_detected = true;
-                write_out_allowed = false;
-                break;
-            }
+        if let Some(why) = hostile_reason(out_p) {
+            // Unsafe output name (device, ADS, link, traversal ...): never opened, never written.
+            hostile_out = Some(why);
+            write_out_allowed = false;
+        } else if protected.iter().any(|ep| paths_alias(ep, out_p)) {
+            collision_detected = true;
+            write_out_allowed = false;
         }
         if write_out_allowed {
             let sentinel = build_envelope(
@@ -423,7 +461,8 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
                 vec!["Non-ACCEPT sentinel written prior to execution".to_string()],
                 None,
             );
-            if atomic_write_json(out_p, &sentinel).is_err() {
+            if let Err(e) = atomic_write_json(out_p, &sentinel) {
+                write_failed = Some(e);
                 write_out_allowed = false;
             }
         }
@@ -441,7 +480,7 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
                 .chain(args.pre_gate_receipt.iter())
                 .chain(args.evidence_artifacts.iter());
             for p in declared {
-                if let Ok(raw) = fs::read(p) {
+                if let Ok(raw) = read_capped(p, MAX_ARTIFACT_BYTES) {
                     let lbl = p.file_name().and_then(|s| s.to_str()).unwrap_or("input");
                     hits.extend(scan_bytes_for_leaks(&raw, lbl, &forbidden));
                     let ext = p.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase());
@@ -454,18 +493,7 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
                 }
             }
             if !hits.is_empty() {
-                env["verdict"] = json!("SECURITY_VIOLATION");
-                env["exit_code"] = json!(13);
-                env["violated_rule"] = json!("BLIND_KEY_LEAK");
-                env["retryable"] = json!(false);
-                let artifacts = env
-                    .get("evidence_artifacts")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(chain) = env.get_mut("gate_chain").and_then(|v| v.as_object_mut()) {
-                    bind_chain(chain, "SECURITY_VIOLATION", 13, &artifacts);
-                }
+                escalate(&mut env, "SECURITY_VIOLATION", 13, "BLIND_KEY_LEAK", false);
                 if let Some(arr) = env.get_mut("checks").and_then(|v| v.as_array_mut()) {
                     arr.push(json!({"name": "blind_leak_guard", "threshold": 0, "measured": hits.len(), "passed": false}));
                 }
@@ -473,6 +501,17 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
                 if let Some(arr) = env.get_mut("reasons").and_then(|v| v.as_array_mut()) {
                     arr.extend(why.into_iter().map(|r| json!(r)));
                 }
+            }
+        }
+        if let Some(why) = hostile_out {
+            if let Some(arr) = env.get_mut("checks").and_then(|v| v.as_array_mut()) {
+                arr.push(json!({"name": "json_out_safe_path", "threshold": true, "measured": false, "passed": false}));
+            }
+            if let Some(arr) = env.get_mut("reasons").and_then(|v| v.as_array_mut()) {
+                arr.push(json!(format!("--json-out refused: {}", why)));
+            }
+            if env.get("verdict").and_then(|v| v.as_str()) != Some("SECURITY_VIOLATION") {
+                escalate(&mut env, "SECURITY_VIOLATION", 13, "JSON_OUT_HOSTILE_PATH", false);
             }
         }
         if collision_detected {
@@ -483,22 +522,28 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
                 arr.push(json!("Entry guard blocked --json-out write due to collision with protected input/evidence"));
             }
             if env.get("verdict").and_then(|v| v.as_str()) == Some("ACCEPT") {
-                env["verdict"] = json!("INCONCLUSIVE");
-                env["exit_code"] = json!(12);
-                env["violated_rule"] = json!("JSON_OUT_COLLISION");
-                let artifacts = env
-                    .get("evidence_artifacts")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(chain) = env.get_mut("gate_chain").and_then(|v| v.as_object_mut()) {
-                    bind_chain(chain, "INCONCLUSIVE", 12, &artifacts);
+                escalate(&mut env, "INCONCLUSIVE", 12, "JSON_OUT_COLLISION", true);
+            }
+        }
+        let mut write_err = write_failed.clone();
+        if write_out_allowed {
+            if let Some(ref out_p) = args.json_out {
+                if let Err(e) = atomic_write_json(out_p, &env) {
+                    write_err = Some(e);
                 }
             }
         }
-        if write_out_allowed {
-            if let Some(ref out_p) = args.json_out {
-                let _ = atomic_write_json(out_p, &env);
+        if let Some(e) = write_err {
+            // Never silent: a receipt that could not be written cannot back an ACCEPT.
+            eprintln!("[ERROR] --json-out receipt not written: {}", e);
+            if let Some(arr) = env.get_mut("checks").and_then(|v| v.as_array_mut()) {
+                arr.push(json!({"name": "json_out_written", "threshold": true, "measured": false, "passed": false}));
+            }
+            if let Some(arr) = env.get_mut("reasons").and_then(|v| v.as_array_mut()) {
+                arr.push(json!(format!("--json-out receipt could not be written: {}", e)));
+            }
+            if env.get("verdict").and_then(|v| v.as_str()) == Some("ACCEPT") {
+                escalate(&mut env, "INCONCLUSIVE", 12, "JSON_OUT_WRITE_FAILED", true);
             }
         }
         println!("{}", serde_json::to_string_pretty(&env).unwrap_or_default());
@@ -506,6 +551,24 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
     };
 
     // Entry guards
+    if is_blank(&args.gate_id) || is_blank(&args.source_skill) || is_blank(&args.source_commit) {
+        return finalize(build_envelope(
+            &args,
+            "ENTRY_GUARD",
+            "INCONCLUSIVE",
+            Some("INVALID_ARGUMENT"),
+            true,
+            vec![json!({"name": "identity_arguments_non_blank", "threshold": true, "measured": false, "passed": false})],
+            false,
+            vec![],
+            &retrieval_time,
+            &execution_time,
+            mono_start,
+            None,
+            vec!["gate_id, source_skill and source_commit must be non-blank".to_string()],
+            None,
+        ));
+    }
     if args.timeout_sec <= 0 || args.timeout_sec > MAX_TIMEOUT_SEC as i64 {
         return finalize(build_envelope(
             &args,
@@ -542,11 +605,29 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
             None,
         ));
     }
+    if args.child_cmd.iter().any(|a| a.is_empty()) || is_windows_shell_script(&args.child_cmd[0]) {
+        return finalize(build_envelope(
+            &args,
+            "ENTRY_GUARD",
+            "INCONCLUSIVE",
+            Some("INVALID_CHILD_CMD"),
+            true,
+            vec![json!({"name": "child_cmd_well_formed", "threshold": true, "measured": false, "passed": false})],
+            false,
+            vec![],
+            &retrieval_time,
+            &execution_time,
+            mono_start,
+            None,
+            vec!["Child command must be non-empty strings and must not be a Windows shell script (.bat/.cmd)".to_string()],
+            None,
+        ));
+    }
 
     // SEC-02: Scan ALL parent receipts for blind-eval key leaks BEFORE any early return (13 > 11 > 10 > 12 > 0)
     let mut early_parent_leaks = Vec::new();
     for pr in &args.parent_receipts {
-        if let Ok(raw) = fs::read(pr) {
+        if let Some(raw) = read_receipt(pr) {
             let lbl = format!("parent:{}", pr.file_name().and_then(|s| s.to_str()).unwrap_or("p"));
             early_parent_leaks.extend(scan_bytes_for_leaks(&raw, &lbl, &forbidden));
             let txt = String::from_utf8_lossy(&raw);
@@ -618,7 +699,7 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
         ));
     };
 
-    let g1_raw = match fs::read(g1_path) {
+    let g1_raw = match read_capped(g1_path, MAX_RECEIPT_BYTES) {
         Ok(b) => b,
         Err(_) => {
             g1_status = "ERROR".to_string();
@@ -666,8 +747,9 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
         ));
     }
 
-    let g1_obj = match strict_parse_json(&g1_txt) {
-        Ok(Value::Object(m)) if m.get("schema").and_then(|v| v.as_str()) == Some("yamrail.geom_precheck.v1") => m,
+    let g1_strict_txt = std::str::from_utf8(&g1_raw).ok();
+    let g1_obj = match g1_strict_txt.map(strict_parse_json) {
+        Some(Ok(Value::Object(m))) if m.get("schema").and_then(|v| v.as_str()) == Some("yamrail.geom_precheck.v1") => m,
         _ => {
             g1_status = "ERROR".to_string();
             g2_status = "SKIPPED_AFTER_GATE_1_ERROR".to_string();
@@ -748,7 +830,7 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
             Some(mk_chain(&g1_input_sha, &g1_status, &g1_rec_sha, &g2_status, &g2_rec_sha, &g2_override_fp)),
         ));
     };
-    let actual_in_sha = match fs::read(in_file) {
+    let actual_in_sha = match read_capped(in_file, MAX_INPUT_BYTES) {
         Ok(b) => sha256_hex(&b),
         Err(_) => {
             g2_status = "SKIPPED_AFTER_TOCTOU_READ_ERROR".to_string();
@@ -795,7 +877,7 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
 
     // --- GATE 2: Pravda Screen v0.5 HOLD lock (DEF-B05) ---
     if let Some(ref p_rec) = args.pre_gate_receipt {
-        if let Ok(raw_p) = fs::read(p_rec) {
+        if let Some(raw_p) = read_receipt(p_rec) {
             g2_rec_sha = Some(sha256_hex(&raw_p));
             let mut g2_leaks = scan_bytes_for_leaks(&raw_p, "pre_gate_receipt", &forbidden);
             g2_leaks.extend(scan_text_uescapes_for_leaks(&String::from_utf8_lossy(&raw_p), "pre_gate_receipt", &forbidden));
@@ -839,7 +921,7 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
         ));
     }
 
-    match args.human_override_token.as_deref().map(str::trim) {
+    match args.human_override_token.as_deref().map(ascii_trim) {
         Some(tok) if !tok.is_empty() => {
             g2_override_fp = Some(redact_key_id(tok));
             g2_status = "HUMAN_OVERRIDE_INTERIM_V04_HOLD".to_string();
@@ -897,7 +979,7 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
     let mut leak_hits = Vec::new();
     leak_hits.extend(scan_bytes_for_leaks(&run.stdout, "stdout", &forbidden));
     leak_hits.extend(scan_bytes_for_leaks(&run.stderr, "stderr", &forbidden));
-    let stdout_txt = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    let stdout_txt = ascii_trim(&String::from_utf8_lossy(&run.stdout)).to_string();
     let stderr_txt = String::from_utf8_lossy(&run.stderr).to_string();
     leak_hits.extend(scan_text_uescapes_for_leaks(&stdout_txt, "stdout", &forbidden));
     leak_hits.extend(scan_text_uescapes_for_leaks(&stderr_txt, "stderr", &forbidden));
@@ -905,7 +987,7 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
     let mut evidence_list = Vec::new();
     let mut missing_artifacts = Vec::new();
     for ep in &args.evidence_artifacts {
-        match fs::read(ep) {
+        match read_capped(ep, MAX_ARTIFACT_BYTES) {
             Ok(raw) => {
                 let name = ep.file_name().and_then(|s| s.to_str()).unwrap_or("artifact");
                 evidence_list.push(json!({"path": ep.to_string_lossy().replace('\\', "/"), "sha256": sha256_hex(&raw)}));
@@ -925,10 +1007,13 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
     } else {
         match strict_parse_json(&stdout_txt) {
             Ok(v) => {
-                if let Ok(jh) = scan_json_value_for_leaks(&v, &forbidden, 0) {
-                    leak_hits.extend(jh);
+                match scan_json_value_for_leaks(&v, &forbidden, 0) {
+                    Ok(jh) => {
+                        leak_hits.extend(jh);
+                        parsed_payload = Some(v);
+                    }
+                    Err(e) => parse_error = Some(e),
                 }
-                parsed_payload = Some(v);
             }
             Err(e) => parse_error = Some(e),
         }
@@ -980,6 +1065,26 @@ pub fn run_gate_cli(args: GateArgs) -> i32 {
             mono_start,
             None,
             vec![format!("Isolated validator timed out after {}s (JobObject process tree reaped)", args.timeout_sec)],
+            Some(gate_chain),
+        ));
+    }
+
+    if run.output_truncated {
+        pre_checks.push(json!({"name": "child_output_within_limit", "threshold": true, "measured": false, "passed": false}));
+        return finalize(build_envelope(
+            &args,
+            "GATE_3_EGRESS_SIEVE",
+            "INCONCLUSIVE",
+            Some("CHILD_OUTPUT_TOO_LARGE"),
+            true,
+            pre_checks,
+            false,
+            evidence_list,
+            &retrieval_time,
+            &execution_time,
+            mono_start,
+            None,
+            vec!["Child output exceeded the capture limit; the child was stopped".to_string()],
             Some(gate_chain),
         ));
     }

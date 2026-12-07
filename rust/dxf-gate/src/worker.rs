@@ -1,6 +1,7 @@
 //! Isolated file-IPC worker runner (`worker-run`) for GPL/LGPL solvers.
 //! Enforces TC-COMB-05, SEC-03, DEF-B07, and FIX-DEF-A04 (Win32 Job Object).
 
+use crate::pathguard::{hostile_reason, read_capped, MAX_INPUT_BYTES, MAX_RECEIPT_BYTES};
 use crate::process_job::run_subprocess_isolated;
 use crate::strict_json::{sha256_hex, strict_parse_json};
 use chrono::Utc;
@@ -246,16 +247,6 @@ pub fn run_worker(
         exit_code
     };
 
-    if worker_cmd.is_empty() {
-        return emit_err(
-            "ERROR",
-            12,
-            "Missing worker command after '--'".to_string(),
-            None,
-            None,
-        );
-    }
-
     let wd: PathBuf = match work_dir {
         Some(w) => w.to_path_buf(),
         None => output_json
@@ -265,6 +256,15 @@ pub fn run_worker(
     };
 
     // Strict monotonic precedence: SECURITY_VIOLATION (13) FIRST!
+    if let Some(why) = hostile_reason(output_json).or_else(|| hostile_reason(input_file)) {
+        return emit_err(
+            "SECURITY_VIOLATION",
+            13,
+            format!("Hostile worker path rejected: {}", why),
+            None,
+            None,
+        );
+    }
     if !is_confined(output_json, &wd) {
         return emit_err(
             "SECURITY_VIOLATION",
@@ -284,6 +284,16 @@ pub fn run_worker(
             "SECURITY_VIOLATION",
             13,
             format!("Input path escapes work_dir: {}", input_file.display()),
+            None,
+            None,
+        );
+    }
+    // Precedence: the path checks above (13) outrank a missing command (12).
+    if worker_cmd.is_empty() {
+        return emit_err(
+            "ERROR",
+            12,
+            "Missing worker command after '--'".to_string(),
             None,
             None,
         );
@@ -314,13 +324,13 @@ pub fn run_worker(
             None,
         );
     }
-    let in_bytes = match fs::read(input_file) {
+    let in_bytes = match read_capped(input_file, MAX_INPUT_BYTES) {
         Ok(b) => b,
         Err(e) => {
             return emit_err(
                 "ERROR",
                 12,
-                format!("Input IPC file unreadable: {}", e),
+                format!("Input IPC file unreadable: {}", e.describe()),
                 None,
                 None,
             )
@@ -357,13 +367,13 @@ pub fn run_worker(
         );
     }
 
-    let out_bytes = match fs::read(output_json) {
+    let out_bytes = match read_capped(output_json, MAX_RECEIPT_BYTES) {
         Ok(b) => b,
         Err(e) => {
             return emit_err(
                 "ERROR",
                 12,
-                format!("Failed to read output JSON: {}", e),
+                format!("Failed to read output JSON: {}", e.describe()),
                 Some(in_sha),
                 run.exit_code,
             )

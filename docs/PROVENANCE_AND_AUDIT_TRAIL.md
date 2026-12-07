@@ -4,12 +4,32 @@
 
 ## Design Boundaries & Honest Limitations
 1. **Structural CP932 State Machine:** Validates CP932 lead/trail byte sequences without embedding full JIS X 0208 assignment tables; unassigned/user-defined lead+trail pairs are structurally accepted.
-2. **Short 2–3 Byte Ambiguity Threshold:** To avoid false positives on short CP932 sequences that also form a valid single UTF-8 CJK character (e.g., `0xE3 0x81 0xA1`), the `DXF-P1-CODEPAGE` UTF-8 mis-encoding guard triggers when a valid-UTF-8 value line contains `>= 2` CJK characters (`U+3000..=U+9FFF`, `U+FF00..=U+FFEF`).
+2. **Short 2–3 Byte Ambiguity Threshold:** To avoid false positives on short CP932 sequences that also form a valid single UTF-8 CJK character (e.g., `0xE3 0x81 0xA1`), the `DXF-P1-CODEPAGE` UTF-8 mis-encoding guard triggers when a single valid-UTF-8 value line contains `>= 2` CJK characters (`U+3000..=U+9FFF`, `U+FF00..=U+FFEF`), or when every line containing non-ASCII bytes is valid UTF-8 and the file as a whole contains `>= 2` such CJK characters (so two lines with one kanji each are also rejected).
 3. **Coordinate Group-Code Coverage:** Strict finite `f64` validation currently covers primary coordinate/real ranges (`10..=59`, `140..=149`, `210..=239`); secondary real ranges (`110..=139`, `460..=469`, `1010..=1059`) are scheduled for a future revision.
 4. **Binary DXF Scope:** `DXF-PBIN-BINARY` checks the 22-byte sentinel, binary `SECTION` prefix, and trailing `EOF` record; interior binary record parsing is out of scope.
 5. **No Binary Redistribution:** No third-party municipal CAD drawings or proprietary AutoCAD sample exports are bundled in this repository.
+6. **Path-Check Window:** Output paths are checked, and files are written atomically, but the interval between the check and the write is not locked; a concurrent local attacker with write access to the destination directory is out of scope. Concurrent runs on one output are safe and the last writer wins. Reserved-name and `:` rules are applied on Windows only.
+7. **`$DWGCODEPAGE` Absent:** An absent or empty `$DWGCODEPAGE` under `DXF-P1-CODEPAGE` is accepted as *undeclared*; the CP932 byte check is not run, symbol names are decoded as CP932, and an advisory is emitted. Unrecognized values (non-ASCII, or an inexact 932/SJIS/SHIFT/JIS name) and duplicate declarations are rejected. For receipt compatibility with v0.1.0 the `effective_encoding` field (and reason texts) report the nominal default `ansi_1252` when the variable is absent; it does not describe symbol-name decoding, which is CP932 as the advisory states.
+8. **Gate 2 Hold:** `gate` binds a Gate 2 (Pravda Screen) stage that is not promoted: a `--pre-gate-receipt` is always held at `Exit 12` (`PRAVDA_V05_NOT_PROMOTED_HOLD`), and without it any non-blank `--human-override-token` allows the run to continue to a child verdict, otherwise `Exit 12` (`PRAVDA_V04_UNPROMOTED_HOLD`). The token is an explicit human override, not an authentication mechanism, and `human_gate` stays `NOT_EXECUTED`.
+9. **Other Subcommands:** `calc` (`tolerance-stackup`, `machine-sizing`, `margin-check`) reads one JSON file (16 MiB cap) and returns `10`/`11`/`12`; `worker-run` checks `--input` / `--output-json` before running the worker (the output file is written by the worker, not by `dxf-gate`, and is then read and hashed). `--version` exits `0` for the top-level command only; the Python scripts and subcommand entry points treat it as a usage error (`12`).
+10. **Operational Identifiers:** Some historical rule names and comments (for example `TC_COMB_01_TOCTOU_HASH_MISMATCH`) are retained from v0.1.0 for receipt compatibility with Paper 07; the package version string still reads `0.1.0`.
+
+## Version Correspondence
+- Paper 07 (SXF → Jw_cad → DXF quarantine gate): Jxiv submission 7600, revision R003.
+- Public release described by the paper: v0.1.0, commit `41df84087409e99be08d9e2fed0ccecadc3d5cc0`.
+- This tree: staging revision after v0.1.0, not yet public. The behaviours listed below under "Hardening Changes" are not part of v0.1.0.
+
+## Hardening Changes (relative to v0.1.0)
+| Area | Change |
+| :--- | :--- |
+| Paths | Hostile-path refusal (`Exit 13`) for every output path; atomic writes; identity-based collision detection (resolves Known limitation 1 of the v0.1.0 notes); symlink/junction components and entries refused. |
+| CLI | Usage errors are `Exit 12` with a record (resolves Known limitation 3); duplicate single-value flags and abbreviations are usage errors in Python as in Rust; precedence `13 > 11 > 10 > 12 > 0` for all subcommands; receipt-write failures never silent. |
+| Parity | Python receipts carry `gate_stage`, `verdict`, `violated_rule`, `retryable` (resolves Known limitation 2); ASCII-only case folding and trimming; strict taint and Gate 1 receipt rules; JSON depth, surrogate and integer handling aligned; CP932 single bytes `0xA0`, `0xFD`–`0xFF` rejected in both; identical STEP reason text. |
+| Encoding | `$DWGCODEPAGE` classification (absent / exact CP932 name / other / unrecognized / duplicate) with checks `dxf_p1_dwgcodepage_recognized` and `dxf_no_duplicate_dwgcodepage`. |
+| Resources | Input, receipt, artifact and child-output caps; non-regular inputs refused. |
 
 ## Verification Summary
-- **Rust Build & Lint:** `cargo build --release --locked` (`EXIT=0`), `cargo clippy --all-targets --locked -- -D warnings` (`0` warnings), `cargo test --locked` (`3/3` passed).
+- **Rust Build & Lint:** `cargo build --release --locked` (`EXIT=0`), `cargo clippy --all-targets --locked -- -D warnings` (`0` warnings), `cargo test --locked` (`10/10` passed).
 - **Standalone Matrix & 3-Stage SIEVE Path Suites:** `tests/test_dxf_profile_matrix.py` (`25/25` synthetic full-era + adversarial cases, 100% Python/Rust parity, `panic=0`) and `tests/test_dxf_sieve_paths.py` (`35/35` compound 3-stage SIEVE and repair path cases, Win32 JobObject grandchild `alive=False`, `panic=0`).
 - **Symbol Guard & Repair Suite:** `tests/test_dxf_symbol_guard_and_repair.py` (all cases passed, including CP932 vendor-specific characters; 100% Python/Rust validation parity, `panic=0`). Repair itself is implemented in Rust only.
+- **Hardening Regression Suite:** `tests/test_hostile_paths_and_parity.py` (`233` cases on Windows; a few link and Windows-name cases are skipped or not applicable on other platforms: hostile and aliased output paths, link directories, atomic and concurrent writes, usage errors and duplicate flags, the full exit-precedence matrix, Rust/Python parity of receipts, `$DWGCODEPAGE` branches, CP932/UTF-8 byte forms, resource limits; `panic=0`). It requires the Rust release binary.

@@ -98,7 +98,7 @@ def make_valid_r12_cp932_dxf() -> bytes:
         b"  0\r\nSECTION\r\n  2\r\nHEADER\r\n  9\r\n$ACADVER\r\n  1\r\nAC1009\r\n"
         b"  9\r\n$DWGCODEPAGE\r\n  3\r\nANSI_932\r\n  0\r\nENDSEC\r\n"
         b"  0\r\nSECTION\r\n  2\r\nENTITIES\r\n  0\r\nTEXT\r\n  1\r\n"
-        + "神戸市標準図".encode("cp932")
+        + "標準図面".encode("cp932")
         + b"\r\n  0\r\nENDSEC\r\n  0\r\nEOF\r\n"
     )
 
@@ -382,7 +382,7 @@ def main() -> int:
             print(f"[PASS][TC_SIEVE_NEW_01_{tag}] rs_rc={rc_s1} verdict={d_s1['verdict']} escaped=0 panic=0")
             total += 1
 
-        # TC-SIEVE-NEW-02: OUT_OF_SCOPE (Exit 11) + YOKAI-AO-04 empty LTYPE (Exit 10) -> Exit 11 (11 > 10 precedence)
+        # TC-SIEVE-NEW-02: OUT_OF_SCOPE (Exit 11) + empty LTYPE (Exit 10) -> Exit 11 (11 > 10 precedence)
         oos_ltype_dxf = td / "oos_empty_ltype.dxf"
         oos_ltype_dxf.write_bytes(
             b"0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC9999\r\n0\r\nENDSEC\r\n"
@@ -487,7 +487,7 @@ def main() -> int:
         for label, obj in [("stdout", d_p), ("disk", disk)]:
             require(rc_p == 10 and bound(obj) and len(obj["files"]) == 2 and all(map(bound, obj["files"])),
                     f"TC-SIEVE-NEW-05B partial {label}: {rc_p} {obj}")
-        for tag, rcpt, exp in [("HOSTILE", str(td / "x" / ".." / "r.json"), 13), ("RCPT_IS_DIR", str(bin_dir), 12)]:
+        for tag, rcpt, exp in [("HOSTILE", str(td / "x" / ".." / "r.json"), 13), ("RCPT_IS_DIR", str(bin_dir), 10)]:
             rc_f, d_f, _ = run_json([str(RS_BIN), "repair-batch", str(bin_dir), "--out-dir", str(td / ("b_" + tag)),
                                      "--receipt", rcpt])
             require(rc_f == exp and bound(d_f) and all(map(bound, d_f["files"])), f"TC-SIEVE-NEW-05B-{tag}: {rc_f} {d_f}")

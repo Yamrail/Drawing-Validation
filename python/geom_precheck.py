@@ -43,6 +43,16 @@ try:
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from dxf_profile import validate_dxf_by_version_profile
+from pathguard import (
+    MAX_INPUT_BYTES,
+    MAX_JSON_BYTES,
+    ReadError,
+    hostile_reason,
+    paths_alias,
+    read_capped,
+    write_atomic,
+)
+from yr_common import UsageErrorParser, strict_json_loads, utf8_lossy
 
 __all__ = ["GEOM_PRECHECK_SCHEMA", "EXIT_CODES", "precheck_input"]
 
@@ -75,24 +85,15 @@ def _detect_kind(path: Path, kind: str) -> str:
 
 
 def _strict_json_loads(raw: str) -> Any:
-    def _reject_const(tok: str):
-        raise ValueError(f"Non-finite JSON constant: {tok}")
+    return strict_json_loads(raw)
 
-    def _checked_float(tok: str) -> float:
-        v = float(tok)
-        if not math.isfinite(v):
-            raise ValueError(f"Non-finite JSON float: {tok}")
-        return v
 
-    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise ValueError(f"Duplicate JSON key: {k!r}")
-            out[k] = v
-        return out
+_ASCII_UPPER = {i: i - 32 for i in range(97, 123)}
 
-    return json.loads(raw, parse_constant=_reject_const, parse_float=_checked_float, object_pairs_hook=_no_dups)
+
+def _ascii_upper(text: str) -> str:
+    """ASCII-only upper-casing (str.upper() would also fold e.g. U+017F to 'S')."""
+    return text.translate(_ASCII_UPPER)
 
 
 def _check_text_hygiene(raw_bytes: bytes, checks: list[dict[str, Any]], reasons: list[str]) -> str | None:
@@ -133,17 +134,21 @@ def precheck_input(input_path: Path, kind: str = "auto") -> dict[str, Any]:
     reasons: list[str] = []
 
     try:
-        raw_bytes = p.read_bytes()
-    except OSError as exc:
+        raw_bytes = read_capped(p, MAX_INPUT_BYTES)
+    except ReadError as exc:
         t_end = _utc_now_iso()
         return {
             "schema": GEOM_PRECHECK_SCHEMA,
             "input_path": str(p).replace("\\", "/"),
+            "gate_stage": "GATE_1_INGRESS_GEOM",
             "input_kind": kind,
             "input_bytes": 0,
             "input_sha256": None,
             "geom_precheck_status": "ERROR",
+            "verdict": "INCONCLUSIVE",
             "exit_code": EXIT_CODES["ERROR"],
+            "violated_rule": "INPUT_UNREADABLE",
+            "retryable": False,
             "checks": [{"name": "file_readable", "passed": False}],
             "reasons": [f"Input unreadable: {exc}"],
             "time_anchor": {"retrieval_time": t_start, "execution_time": t_start, "receipt_time": max(t_start, t_end)},
@@ -187,7 +192,7 @@ def precheck_input(input_path: Path, kind: str = "auto") -> dict[str, Any]:
 
         elif eff_kind == "stl":
             # Detect ASCII vs binary STL
-            is_ascii = raw_bytes.lstrip().startswith(b"solid") and b"facet normal" in raw_bytes and b"endsolid" in raw_bytes
+            is_ascii = raw_bytes.lstrip(b" \t\n\x0c\r").startswith(b"solid") and b"facet normal" in raw_bytes and b"endsolid" in raw_bytes
             if is_ascii:
                 txt = _check_text_hygiene(raw_bytes, checks, reasons)
                 if txt is not None:
@@ -210,7 +215,10 @@ def precheck_input(input_path: Path, kind: str = "auto") -> dict[str, Any]:
         else:
             txt = _check_text_hygiene(raw_bytes, checks, reasons)
             if txt is not None:
-                if eff_kind == "json":
+                if eff_kind == "json" and len(raw_bytes) > MAX_JSON_BYTES:
+                    checks.append({"name": "strict_json_parse", "passed": False})
+                    reasons.append(f"Strict JSON validation failed: JSON input exceeds the {MAX_JSON_BYTES} byte limit")
+                elif eff_kind == "json":
                     try:
                         _strict_json_loads(txt)
                         checks.append({"name": "strict_json_parse", "passed": True})
@@ -219,7 +227,7 @@ def precheck_input(input_path: Path, kind: str = "auto") -> dict[str, Any]:
                         reasons.append(f"Strict JSON validation failed: {exc}")
 
                 elif eff_kind == "step":
-                    up = txt.upper()
+                    up = _ascii_upper(txt)
                     has_hdr = "ISO-10303-21;" in up and "END-ISO-10303-21;" in up
                     has_unit = any(tok in up for tok in ("SI_UNIT", "LENGTH_UNIT", "CONVERSION_BASED_UNIT"))
                     has_solid = any(tok in up for tok in ("MANIFOLD_SOLID_BREP", "CLOSED_SHELL"))
@@ -247,8 +255,16 @@ def precheck_input(input_path: Path, kind: str = "auto") -> dict[str, Any]:
     if t_end < t_start:
         t_end = t_start
 
+    rule: str | None
+    if status == "PASS":
+        rule = None
+    elif status == "OUT_OF_SCOPE":
+        rule = "GATE_1_DXF_UNKNOWN_ACADVER"
+    else:
+        rule = "GATE_1_QUARANTINE_REJECT"
     rec = {
         "schema": GEOM_PRECHECK_SCHEMA,
+        "gate_stage": "GATE_1_INGRESS_GEOM",
         "input_path": str(p).replace("\\", "/"),
         "input_kind": eff_kind,
         "input_bytes": len(raw_bytes),
@@ -256,6 +272,8 @@ def precheck_input(input_path: Path, kind: str = "auto") -> dict[str, Any]:
         "geom_precheck_status": status,
         "verdict": "ACCEPT" if status == "PASS" else status,
         "exit_code": EXIT_CODES[status],
+        "violated_rule": rule,
+        "retryable": status != "PASS",
         "checks": checks,
         "reasons": reasons,
         "time_anchor": {
@@ -274,6 +292,33 @@ def precheck_input(input_path: Path, kind: str = "auto") -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Fail-closed boundary: any unexpected error is exit 12 with a record, never a traceback / exit 1."""
+    try:
+        return _main(argv)
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - deliberate fail-closed catch-all
+        rec = {
+            "schema": "yamrail.geom_precheck.v1",
+            "gate_stage": "GATE_1_INGRESS_GEOM",
+            "geom_precheck_status": "ERROR",
+            "verdict": "INCONCLUSIVE",
+            "exit_code": 12,
+            "violated_rule": "UNHANDLED_GATE_ERROR",
+            "retryable": False,
+            "checks": [{"name": "no_unhandled_error", "passed": False}],
+            "reasons": [f"Unhandled error: {type(exc).__name__}"],
+            "authority_effect": "NONE",
+            "canonical_effect": "NONE",
+            "human_gate": "NOT_EXECUTED",
+            "external_effect_allowed": False,
+        }
+        print(json.dumps(rec, ensure_ascii=False, indent=2))
+        print(f"[ERROR] unhandled error: {type(exc).__name__}", file=sys.stderr)
+        return 12
+
+
+def _main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
@@ -281,23 +326,51 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
 
-    ap = argparse.ArgumentParser(description="Gate 1 (Ingress) Pre-LLM quarantine & geometry precheck CLI.")
-    ap.add_argument("input_file", help="Path to raw input file to quarantine-check")
+    ap = UsageErrorParser(description="Gate 1 (Ingress) Pre-LLM quarantine & geometry precheck CLI.")
+    from yr_common import nonempty_path
+
+    ap.add_argument("input_file", type=nonempty_path, help="Path to raw input file to quarantine-check")
     ap.add_argument("--kind", choices=VALID_KINDS, default="auto", help="Explicit input format (default: auto)")
-    ap.add_argument("--json-out", help="Optional path to write yamrail.geom_precheck.v1 receipt JSON")
+    ap.add_argument("--json-out", type=nonempty_path, help="Optional path to write yamrail.geom_precheck.v1 receipt JSON")
     args = ap.parse_args(argv)
 
     receipt = precheck_input(Path(args.input_file), kind=args.kind)
-    rendered = json.dumps(receipt, ensure_ascii=False, indent=2, allow_nan=False)
+    final_rc = int(receipt["exit_code"])
     if args.json_out:
         out_p = Path(args.json_out)
-        if out_p.resolve() == Path(args.input_file).resolve():
-            print("[ERROR] --json-out cannot collide with input_file", file=sys.stderr)
-            return EXIT_CODES["ERROR"]
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(rendered + "\n", encoding="utf-8")
-    print(rendered)
-    return int(receipt["exit_code"])
+        hostile = False
+        note: tuple[str, str, str] | None = None
+        why = hostile_reason(out_p)
+        if why is not None:
+            hostile = True
+            note = ("GEOM_OUT_HOSTILE_PATH", "json_out_safe_path", f"--json-out refused: {why}")
+        elif paths_alias(out_p, args.input_file):
+            note = (
+                "JSON_OUT_COLLISION",
+                "json_out_no_collision",
+                "--json-out must not alias the input file (same path, hard link, symlink or junction)",
+            )
+        else:
+            rendered_ok = json.dumps(receipt, ensure_ascii=False, indent=2, allow_nan=False)
+            try:
+                write_atomic(out_p, utf8_lossy(rendered_ok + "\n"))
+            except OSError as exc:
+                note = ("JSON_OUT_WRITE_FAILED", "json_out_written", f"--json-out receipt could not be written: {exc}")
+        if note is not None:
+            rule, check, reason = note
+            print(f"[ERROR] {reason}", file=sys.stderr)
+            receipt["checks"].append({"name": check, "passed": False})
+            receipt["reasons"].append(reason)
+            if hostile:
+                receipt.update(geom_precheck_status="ERROR", verdict="SECURITY_VIOLATION", exit_code=13,
+                               violated_rule=rule, retryable=False)
+                final_rc = 13
+            elif final_rc == 0:
+                receipt.update(geom_precheck_status="ERROR", verdict="INCONCLUSIVE", exit_code=12,
+                               violated_rule=rule, retryable=True)
+                final_rc = 12
+    print(json.dumps(receipt, ensure_ascii=False, indent=2, allow_nan=False))
+    return final_rc
 
 
 if __name__ == "__main__":

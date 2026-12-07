@@ -59,22 +59,56 @@ impl SymbolCodepage {
     }
 }
 
+/// `$DWGCODEPAGE` declaration classes (identical in the Python reference):
+/// - `Absent`: no value (absent or empty)
+/// - `Cp932`: an exact member of `CP932_NAMES`
+/// - `Unrecognized`: non-ASCII, or mentions 932 / SJIS / SHIFT / JIS without being an exact member
+/// - `Other`: any other ASCII value (decoded as a single-byte Windows code page)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodepageDecl {
+    Absent,
+    Cp932,
+    Unrecognized,
+    Other,
+}
+
+const CP932_NAMES: [&str; 10] = [
+    "ANSI_932", "DOS932", "CP932", "MS932", "WINDOWS-31J", "SJIS", "SHIFT_JIS", "SHIFT-JIS",
+    "SHIFTJIS", "X-SJIS",
+];
+
+pub fn classify_dwgcodepage(dwgcodepage: Option<&str>) -> CodepageDecl {
+    let Some(cp) = dwgcodepage.filter(|s| !s.is_empty()) else {
+        return CodepageDecl::Absent;
+    };
+    let up = cp.to_ascii_uppercase();
+    if CP932_NAMES.contains(&up.as_str()) {
+        return CodepageDecl::Cp932;
+    }
+    if !up.is_ascii() {
+        return CodepageDecl::Unrecognized;
+    }
+    if up.contains("932") || up.contains("SJIS") || up.contains("SHIFT") || up.contains("JIS") {
+        return CodepageDecl::Unrecognized;
+    }
+    CodepageDecl::Other
+}
+
 pub fn resolve_symbol_codepage(profile_id: &str, dwgcodepage: Option<&str>) -> SymbolCodepage {
     if profile_id == "DXF-P2-UTF8" {
         return SymbolCodepage::Utf8;
     }
-    if let Some(cp) = dwgcodepage.filter(|s| !s.is_empty()) {
-        let up = cp.to_ascii_uppercase();
-        if up.contains("932") || up.contains("SJIS") || up.contains("SHIFT") {
-            return SymbolCodepage::Cp932;
+    match classify_dwgcodepage(dwgcodepage) {
+        CodepageDecl::Cp932 | CodepageDecl::Unrecognized => SymbolCodepage::Cp932,
+        CodepageDecl::Other => SymbolCodepage::Cp1252,
+        CodepageDecl::Absent => {
+            if profile_id == "DXF-P1-CODEPAGE" {
+                // Jw_cad / legacy R12 exports omit $DWGCODEPAGE and use CP932
+                SymbolCodepage::Cp932
+            } else {
+                SymbolCodepage::Cp1252
+            }
         }
-        return SymbolCodepage::Cp1252;
-    }
-    if profile_id == "DXF-P1-CODEPAGE" {
-        // Priority 2: Jw_cad / legacy R12 exports omit $DWGCODEPAGE and use CP932
-        SymbolCodepage::Cp932
-    } else {
-        SymbolCodepage::Cp1252
     }
 }
 
@@ -89,9 +123,7 @@ pub fn is_supported_symbol_codepage(profile_id: &str, dwgcodepage: Option<&str>)
             return true;
         };
         let up = cp.to_ascii_uppercase();
-        return up.contains("932")
-            || up.contains("SJIS")
-            || up.contains("SHIFT")
+        return classify_dwgcodepage(Some(cp)) == CodepageDecl::Cp932
             || up == "ANSI_1252"
             || up == "ASCII"
             || up == "ISO8859_1"
@@ -481,6 +513,7 @@ pub fn validate_dxf_by_version_profile(raw: &[u8]) -> DxfValidationResult {
     let mut acadver: Option<String> = None;
     let mut duplicate_acadver = false;
     let mut dwgcodepage: Option<String> = None;
+    let mut duplicate_dwgcodepage = false;
     let mut insunits_present = false;
     let mut insunits_outside_header = false;
     let mut illegal_tables_gc65_line: Option<usize> = None;
@@ -597,7 +630,11 @@ pub fn validate_dxf_by_version_profile(raw: &[u8]) -> DxfValidationResult {
                 }
             } else if current_header_var.as_deref() == Some("$DWGCODEPAGE") && code == 3 {
                 if !val_trim_upper.is_empty() {
-                    dwgcodepage = Some(val_trim_upper);
+                    if dwgcodepage.is_some() {
+                        duplicate_dwgcodepage = true;
+                    } else {
+                        dwgcodepage = Some(val_trim_upper);
+                    }
                 }
             } else if current_header_var.as_deref() == Some("$INSUNITS") && code == 70 {
                 insunits_present = true;
@@ -784,6 +821,11 @@ pub fn validate_dxf_by_version_profile(raw: &[u8]) -> DxfValidationResult {
         reasons.push("Duplicate $ACADVER declaration detected in HEADER section".to_string());
     }
 
+    checks.push(json!({"name": "dxf_no_duplicate_dwgcodepage", "passed": !duplicate_dwgcodepage}));
+    if duplicate_dwgcodepage {
+        reasons.push("Duplicate $DWGCODEPAGE declaration detected in HEADER section".to_string());
+    }
+
     checks.push(json!({"name": "dxf_no_nan_inf_coords", "passed": nan_inf_coord_line.is_none()}));
     if let Some(ln) = nan_inf_coord_line {
         reasons.push(format!("Non-finite coordinate value (NAN/INF) detected at line {}", ln));
@@ -851,7 +893,8 @@ pub fn validate_dxf_by_version_profile(raw: &[u8]) -> DxfValidationResult {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("ANSI_1252");
-            let is_cp932 = cp.contains("932") || cp.contains("SJIS") || cp.contains("SHIFT");
+            let decl = classify_dwgcodepage(dwgcodepage.as_deref());
+            let is_cp932 = decl == CodepageDecl::Cp932;
             effective_encoding = if is_cp932 {
                 "cp932".to_string()
             } else {
@@ -861,6 +904,19 @@ pub fn validate_dxf_by_version_profile(raw: &[u8]) -> DxfValidationResult {
             checks.push(json!({"name": "dxf_p1_no_utf8_bom", "passed": !has_utf8_bom}));
             if has_utf8_bom {
                 reasons.push("UTF-8 BOM rejected in DXF-P1-CODEPAGE profile".to_string());
+            }
+
+            checks.push(json!({"name": "dxf_p1_dwgcodepage_recognized", "passed": decl != CodepageDecl::Unrecognized}));
+            if decl == CodepageDecl::Unrecognized {
+                reasons.push(format!(
+                    "Unrecognized $DWGCODEPAGE value '{}' (non-ASCII or an inexact CP932-family name)",
+                    cp
+                ));
+            } else if decl == CodepageDecl::Absent {
+                advisories.push(
+                    "$DWGCODEPAGE absent: encoding undeclared; CP932 byte validation not run, symbol names decoded as CP932"
+                        .to_string(),
+                );
             }
 
             if is_cp932 {

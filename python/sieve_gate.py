@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SIEVE_GATE_V1 - Standardized fail-closed deterministic gate wrapper (v1.1).
 
-Implements the `sieve.gate.v1` contract (TASK-20261204-CMU-ME-SKILLS-AUDIT)
+Implements the `sieve.gate.v1` contract
 with yr.binding/1 non-authority invariants and zero external dependencies
 (Python 3.11+ standard library only).
 
@@ -36,6 +36,34 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+try:
+    from pathguard import (
+        MAX_ARTIFACT_BYTES,
+        MAX_CHILD_OUTPUT_BYTES,
+        MAX_INPUT_BYTES,
+        MAX_RECEIPT_BYTES,
+        ReadError,
+        hostile_reason,
+        paths_alias,
+        read_capped,
+        write_atomic,
+    )
+    from yr_common import UsageErrorParser, strict_json_loads
+except ImportError:  # imported from another directory
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from pathguard import (
+        MAX_ARTIFACT_BYTES,
+        MAX_CHILD_OUTPUT_BYTES,
+        MAX_INPUT_BYTES,
+        MAX_RECEIPT_BYTES,
+        ReadError,
+        hostile_reason,
+        paths_alias,
+        read_capped,
+        write_atomic,
+    )
+    from yr_common import UsageErrorParser, strict_json_loads
 
 __all__ = ["SIEVE_SCHEMA", "EXIT_CODES", "ADAPTERS", "run_sieve_gate"]
 
@@ -90,30 +118,25 @@ def _is_strict_bool(val: Any) -> bool:
 
 
 def _strict_json_loads(raw: str) -> Any:
-    def _reject_non_finite(token: str):
-        raise ValueError(f"Non-finite JSON constant rejected: {token}")
+    return strict_json_loads(raw)
 
-    def _checked_float(token: str) -> float:
-        val = float(token)
-        if not math.isfinite(val):
-            raise ValueError(f"Non-finite JSON float rejected: {token}")
-        return val
 
-    def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        obj: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in obj:
-                # DEF-B03: Never echo raw key name in exception message (prevents secret leak on duplicate keys)
-                raise ValueError("Duplicate JSON key rejected")
-            obj[k] = v
-        return obj
+_ASCII_WS = " \t\n\r\x0b\x0c"
+_ASCII_UPPER = {i: i - 32 for i in range(97, 123)}
 
-    return json.loads(
-        raw,
-        parse_constant=_reject_non_finite,
-        parse_float=_checked_float,
-        object_pairs_hook=_no_duplicate_keys,
-    )
+
+def _ascii_strip(text: str) -> str:
+    """Trim exactly the ASCII whitespace set shared with the Rust implementation."""
+    return text.strip(_ASCII_WS)
+
+
+def _ascii_upper(text: str) -> str:
+    """ASCII-only upper-casing (str.upper() would also fold e.g. U+017F to 'S')."""
+    return text.translate(_ASCII_UPPER)
+
+
+def _is_blank(text: str) -> bool:
+    return all(c in _ASCII_WS for c in text)
 
 
 import re
@@ -210,34 +233,60 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
             pass
 
 
-def _run_subprocess_bounded(cmd: list[str], timeout_sec: int) -> tuple[int | None, bytes, bytes, bool]:
-    """Run subprocess with process-tree termination and bounded stdio collection via temp files."""
+def _run_subprocess_bounded(cmd: list[str], timeout_sec: int) -> tuple[int | None, bytes, bytes, bool, bool]:
+    """Run subprocess with process-tree termination and bounded stdio collection via temp files.
+
+    Returns (returncode, stdout, stderr, timed_out, output_truncated). A child that writes more
+    than MAX_CHILD_OUTPUT_BYTES to stdout or stderr is stopped and flagged as truncated.
+    """
     with tempfile.TemporaryDirectory(prefix="yr_sieve_io_") as io_dir:
         out_p = Path(io_dir) / "stdout.bin"
         err_p = Path(io_dir) / "stderr.bin"
-        popen_kwargs: dict[str, Any] = {"shell": False}
+        popen_kwargs: dict[str, Any] = {"shell": False, "stdin": subprocess.DEVNULL}
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else:
             popen_kwargs["start_new_session"] = True
 
+        def _size(p: Path) -> int:
+            try:
+                return p.stat().st_size
+            except OSError:
+                return 0
+
+        truncated = False
+        timed_out = False
         with out_p.open("wb") as f_out, err_p.open("wb") as f_err:
             proc = subprocess.Popen(cmd, stdout=f_out, stderr=f_err, **popen_kwargs)
-            timed_out = False
-            try:
-                proc.wait(timeout=timeout_sec)
-            except subprocess.TimeoutExpired:
-                timed_out = True
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                try:
+                    proc.wait(timeout=0.02)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if _size(out_p) > MAX_CHILD_OUTPUT_BYTES or _size(err_p) > MAX_CHILD_OUTPUT_BYTES:
+                    truncated = True
+                elif time.monotonic() >= deadline:
+                    timed_out = True
+                else:
+                    continue
                 _kill_process_tree(proc)
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
-            rc = None if timed_out else proc.returncode
+                break
+            rc = None if (timed_out or truncated) else proc.returncode
 
-        stdout_bytes = out_p.read_bytes() if out_p.is_file() else b""
-        stderr_bytes = err_p.read_bytes() if err_p.is_file() else b""
-        return rc, stdout_bytes, stderr_bytes, timed_out
+        truncated = truncated or _size(out_p) > MAX_CHILD_OUTPUT_BYTES or _size(err_p) > MAX_CHILD_OUTPUT_BYTES
+        with out_p.open("rb") as f:
+            stdout_bytes = f.read(MAX_CHILD_OUTPUT_BYTES)
+        with err_p.open("rb") as f:
+            stderr_bytes = f.read(MAX_CHILD_OUTPUT_BYTES)
+        if truncated:
+            rc = None
+        return rc, stdout_bytes, stderr_bytes, timed_out, truncated
 
 
 def _bind_chain(
@@ -251,7 +300,9 @@ def _bind_chain(
         "gate_3_exit_code": exit_code,
         "gate_3_artifact_sha256s": [a["sha256"] for a in evidence_artifacts],
     }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    from yr_common import utf8_lossy
+
+    canonical = utf8_lossy(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
     return {**base, "chain_sha256": hashlib.sha256(canonical).hexdigest()}
 
 
@@ -271,6 +322,9 @@ def _build_envelope(
     child_exit_code: int | None,
     reasons: list[str],
     gate_chain: dict[str, Any] | None = None,
+    gate_stage: str = "GATE_3_EGRESS_SIEVE",
+    violated_rule: str | None = None,
+    retryable: bool = False,
 ) -> dict[str, Any]:
     receipt_time = _utc_now_iso()
     if receipt_time < execution_time:
@@ -288,11 +342,14 @@ def _build_envelope(
     return {
         "schema": SIEVE_SCHEMA,
         "gate_id": gate_id,
+        "gate_stage": gate_stage,
         "source_skill": source_skill,
         "source_commit": source_commit,
         "adapter": adapter,
         "verdict": verdict,
         "exit_code": exit_code,
+        "violated_rule": violated_rule,
+        "retryable": retryable,
         "child_exit_code": child_exit_code,
         "checks": checks,
         "validity_bounds_checked": validity_bounds_checked,
@@ -321,7 +378,7 @@ def _check_cross_field_consistency(payload: dict[str, Any], checks: list[dict[st
                 checks.append({"name": f"consistent_{field}", "threshold": "PASS|ACCEPT", "measured": type(val).__name__, "passed": False})
                 reasons.append(f"Field '{field}' must be a string, got {type(val).__name__}")
                 return "REJECT"
-            up = val.strip().upper()
+            up = _ascii_upper(_ascii_strip(val))
             if up not in ("ACCEPT", "PASS"):
                 checks.append({"name": f"consistent_{field}", "threshold": "PASS|ACCEPT", "measured": up, "passed": False})
                 if up == "OUT_OF_SCOPE":
@@ -375,10 +432,10 @@ def _evaluate_adapter(adapter: str, payload: dict[str, Any]) -> tuple[str, list[
             reasons.append("CFD scope_gate is false or missing (OOD)")
             return "OUT_OF_SCOPE", checks, validity_bounds_checked, reasons
         raw_v = payload.get("verdict")
-        v_ok = isinstance(raw_v, str) and raw_v.strip().upper() == "ACCEPT"
+        v_ok = isinstance(raw_v, str) and _ascii_upper(_ascii_strip(raw_v)) == "ACCEPT"
         checks.append({"name": "cfd_validate_verdict", "threshold": "ACCEPT", "measured": raw_v, "passed": v_ok})
         if not v_ok:
-            up = raw_v.strip().upper() if isinstance(raw_v, str) else ""
+            up = _ascii_upper(_ascii_strip(raw_v)) if isinstance(raw_v, str) else ""
             if up == "OUT_OF_SCOPE":
                 reasons.append("CFD validator returned OUT_OF_SCOPE")
                 return "OUT_OF_SCOPE", checks, validity_bounds_checked, reasons
@@ -453,8 +510,11 @@ def _verify_gate_1_and_gate_2(
     pre_gate_receipt_path: Path | None,
     human_override_token: str | None,
     forbidden_leak_keys: tuple[str, ...],
-) -> tuple[str | None, dict[str, Any], list[dict[str, Any]], list[str]]:
-    """Enforce Gate 1 (MANDATORY geom_precheck + TOCTOU re-hash) and Gate 2 (Pravda v0.5 HOLD lock)."""
+) -> tuple[str | None, dict[str, Any], list[dict[str, Any]], list[str], str, str | None, bool]:
+    """Enforce Gate 1 (MANDATORY geom_precheck + TOCTOU re-hash) and Gate 2 (Pravda v0.5 HOLD lock).
+
+    Returns (block_verdict, chain, checks, reasons, gate_stage, violated_rule, retryable).
+    """
     checks: list[dict[str, Any]] = []
     reasons: list[str] = []
     g1_input_sha: str | None = None
@@ -479,67 +539,79 @@ def _verify_gate_1_and_gate_2(
         checks.append({"name": "gate_1_geom_precheck", "threshold": "PASS", "measured": "MISSING", "passed": False})
         reasons.append("Gate 1 (--geom-receipt) is mandatory for 3-stage serial gate; blocked fail-closed before solver")
         g2_status = "SKIPPED_AFTER_GATE_1_MISSING"
-        return "INCONCLUSIVE", _mk_chain(), checks, reasons
+        return "INCONCLUSIVE", _mk_chain(), checks, reasons, "GATE_1_INGRESS_GEOM", "MISSING_GATE_1_RECEIPT", True
 
-    try:
-        raw = geom_receipt_path.read_bytes()
-        g1_receipt_sha = hashlib.sha256(raw).hexdigest()
-        g1_leaks = _scan_bytes_for_leaks(raw, "geom_receipt", forbidden_leak_keys)
-        raw_txt = raw.decode("utf-8", errors="strict")
-        g1_leaks.extend(_scan_text_uescapes_for_leaks(raw_txt, "geom_receipt", forbidden_leak_keys))
-        if g1_leaks:
-            checks.append({"name": "gate_1_blind_leak_guard", "threshold": 0, "measured": len(g1_leaks), "passed": False})
-            reasons.append(f"Forbidden key leaked in Gate 1 receipt: {g1_leaks}")
-            g1_status = "SECURITY_VIOLATION"
-            g2_status = "SKIPPED_AFTER_GATE_1_LEAK"
-            return "SECURITY_VIOLATION", _mk_chain(), checks, reasons
-
-        g1_obj = _strict_json_loads(raw_txt)
-        if not isinstance(g1_obj, dict) or g1_obj.get("schema") != "yamrail.geom_precheck.v1":
-            raise ValueError("Invalid geom_precheck receipt schema")
-        raw_st = g1_obj.get("geom_precheck_status")
-        g1_status = raw_st if raw_st in ("PASS", "REJECT", "OUT_OF_SCOPE", "ERROR") else "INVALID_ENUM"
-        in_sha = g1_obj.get("input_sha256")
-        if isinstance(in_sha, str) and _HEX64_RE.fullmatch(in_sha):
-            g1_input_sha = in_sha
-        g1_ok = (g1_status == "PASS") and (g1_input_sha is not None)
-        checks.append({"name": "gate_1_geom_precheck", "threshold": "PASS", "measured": g1_status, "passed": g1_ok})
-        if not g1_ok:
-            reasons.append(f"Gate 1 (geom_precheck) did not PASS (status={g1_status}); blocking before solver")
-            g2_status = "SKIPPED_AFTER_GATE_1_FAIL"
-            return (g1_status if g1_status in ("REJECT", "OUT_OF_SCOPE") else "INCONCLUSIVE"), _mk_chain(), checks, reasons
-
-        # TC-COMB-01 & SEC-01: Mandatory TOCTOU input file re-hash verification against Gate 1 input_sha256
-        if input_file_path is None:
-            checks.append({"name": "gate_1_toctou_rehash", "threshold": g1_input_sha, "measured": "MISSING_INPUT_FILE", "passed": False})
-            reasons.append("SEC-01: --input-file is mandatory for Gate 1 TOCTOU re-hash verification")
-            g2_status = "SKIPPED_AFTER_MISSING_INPUT_FILE"
-            return "INCONCLUSIVE", _mk_chain(), checks, reasons
-        try:
-            actual_in_sha = hashlib.sha256(input_file_path.read_bytes()).hexdigest()
-        except OSError as exc:
-            checks.append({"name": "gate_1_toctou_rehash", "threshold": g1_input_sha, "measured": "UNREADABLE", "passed": False})
-            reasons.append(f"TOCTOU input file unreadable ({type(exc).__name__})")
-            g2_status = "SKIPPED_AFTER_TOCTOU_READ_ERROR"
-            return "INCONCLUSIVE", _mk_chain(), checks, reasons
-        toctou_ok = actual_in_sha == g1_input_sha
-        checks.append({"name": "gate_1_toctou_rehash", "threshold": g1_input_sha, "measured": actual_in_sha, "passed": toctou_ok})
-        if not toctou_ok:
-            reasons.append("TC-COMB-01 TOCTOU detected: input file SHA-256 mutated after Gate 1 precheck")
-            g1_status = "TOCTOU_HASH_MISMATCH"
-            g2_status = "SKIPPED_AFTER_TOCTOU_VIOLATION"
-            return "SECURITY_VIOLATION", _mk_chain(), checks, reasons
-    except Exception as exc:
+    def _g1_error(rule: str, why: str):
+        nonlocal g1_status, g2_status
         checks.append({"name": "gate_1_geom_precheck", "threshold": "PASS", "measured": "INVALID_RECEIPT", "passed": False})
-        reasons.append(f"Gate 1 receipt unreadable or invalid ({type(exc).__name__})")
+        reasons.append(why)
         g1_status = "ERROR"
         g2_status = "SKIPPED_AFTER_GATE_1_ERROR"
-        return "INCONCLUSIVE", _mk_chain(), checks, reasons
+        return "INCONCLUSIVE", _mk_chain(), checks, reasons, "GATE_1_INGRESS_GEOM", rule, True
+
+    try:
+        raw = read_capped(geom_receipt_path, MAX_RECEIPT_BYTES)
+    except ReadError:
+        return _g1_error("UNREADABLE_GATE_1_RECEIPT", "Gate 1 receipt unreadable")
+    g1_receipt_sha = hashlib.sha256(raw).hexdigest()
+    g1_leaks = _scan_bytes_for_leaks(raw, "geom_receipt", forbidden_leak_keys)
+    g1_leaks.extend(_scan_text_uescapes_for_leaks(raw.decode("utf-8", errors="replace"), "geom_receipt", forbidden_leak_keys))
+    if g1_leaks:
+        checks.append({"name": "gate_1_blind_leak_guard", "threshold": 0, "measured": len(g1_leaks), "passed": False})
+        reasons.append(f"Forbidden key leaked in Gate 1 receipt: {g1_leaks}")
+        g1_status = "SECURITY_VIOLATION"
+        g2_status = "SKIPPED_AFTER_GATE_1_LEAK"
+        return "SECURITY_VIOLATION", _mk_chain(), checks, reasons, "GATE_1_INGRESS_GEOM", "BLIND_KEY_LEAK_GATE_1", False
+
+    try:
+        g1_obj = _strict_json_loads(raw.decode("utf-8", errors="strict"))
+        if not isinstance(g1_obj, dict) or g1_obj.get("schema") != "yamrail.geom_precheck.v1":
+            raise ValueError("Invalid geom_precheck receipt schema")
+    except (ValueError, UnicodeDecodeError):
+        return _g1_error("INVALID_GATE_1_SCHEMA", "Invalid Gate 1 receipt schema")
+    raw_st = g1_obj.get("geom_precheck_status")
+    g1_status = raw_st if raw_st in ("PASS", "REJECT", "OUT_OF_SCOPE", "ERROR") else "INVALID_ENUM"
+    in_sha = g1_obj.get("input_sha256")
+    if isinstance(in_sha, str) and _HEX64_RE.fullmatch(in_sha):
+        g1_input_sha = in_sha
+    g1_ok = (g1_status == "PASS") and (g1_input_sha is not None)
+    checks.append({"name": "gate_1_geom_precheck", "threshold": "PASS", "measured": g1_status, "passed": g1_ok})
+    if not g1_ok:
+        reasons.append(f"Gate 1 (geom_precheck) did not PASS (status={g1_status}); blocking before solver")
+        g2_status = "SKIPPED_AFTER_GATE_1_FAIL"
+        return (
+            (g1_status if g1_status in ("REJECT", "OUT_OF_SCOPE") else "INCONCLUSIVE"),
+            _mk_chain(), checks, reasons, "GATE_1_INGRESS_GEOM", "GATE_1_REJECTED", True,
+        )
+
+    # TC-COMB-01 & SEC-01: Mandatory TOCTOU input file re-hash verification against Gate 1 input_sha256
+    if input_file_path is None:
+        checks.append({"name": "gate_1_toctou_rehash", "threshold": g1_input_sha, "measured": "MISSING_INPUT_FILE", "passed": False})
+        reasons.append("SEC-01: --input-file is mandatory for Gate 1 TOCTOU re-hash verification")
+        g2_status = "SKIPPED_AFTER_MISSING_INPUT_FILE"
+        return "INCONCLUSIVE", _mk_chain(), checks, reasons, "GATE_1_TOCTOU_CHECK", "SEC_01_MISSING_INPUT_FILE", True
+    try:
+        actual_in_sha = hashlib.sha256(read_capped(input_file_path, MAX_INPUT_BYTES)).hexdigest()
+    except ReadError as exc:
+        checks.append({"name": "gate_1_toctou_rehash", "threshold": g1_input_sha, "measured": "UNREADABLE", "passed": False})
+        reasons.append(f"TOCTOU input file unreadable ({exc})")
+        g2_status = "SKIPPED_AFTER_TOCTOU_READ_ERROR"
+        return "INCONCLUSIVE", _mk_chain(), checks, reasons, "GATE_1_TOCTOU_CHECK", "TOCTOU_INPUT_UNREADABLE", True
+    toctou_ok = actual_in_sha == g1_input_sha
+    checks.append({"name": "gate_1_toctou_rehash", "threshold": g1_input_sha, "measured": actual_in_sha, "passed": toctou_ok})
+    if not toctou_ok:
+        reasons.append("TC-COMB-01 TOCTOU detected: input file SHA-256 mutated after Gate 1 precheck")
+        g1_status = "TOCTOU_HASH_MISMATCH"
+        g2_status = "SKIPPED_AFTER_TOCTOU_VIOLATION"
+        return "SECURITY_VIOLATION", _mk_chain(), checks, reasons, "GATE_1_TOCTOU_CHECK", "TC_COMB_01_TOCTOU_HASH_MISMATCH", False
 
     # --- GATE 2: Pravda Screen v0.5 HOLD lock (DEF-B05) ---
     if pre_gate_receipt_path is not None:
         try:
-            raw_p = pre_gate_receipt_path.read_bytes()
+            raw_p = read_capped(pre_gate_receipt_path, MAX_RECEIPT_BYTES)
+        except ReadError:
+            raw_p = None
+        if raw_p is not None:
             g2_receipt_sha = hashlib.sha256(raw_p).hexdigest()
             g2_leaks = _scan_bytes_for_leaks(raw_p, "pre_gate_receipt", forbidden_leak_keys)
             g2_leaks.extend(_scan_text_uescapes_for_leaks(raw_p.decode("utf-8", errors="replace"), "pre_gate_receipt", forbidden_leak_keys))
@@ -547,19 +619,17 @@ def _verify_gate_1_and_gate_2(
                 checks.append({"name": "gate_2_blind_leak_guard", "threshold": 0, "measured": len(g2_leaks), "passed": False})
                 reasons.append(f"Forbidden key leaked in Gate 2 receipt: {g2_leaks}")
                 g2_status = "SECURITY_VIOLATION"
-                return "SECURITY_VIOLATION", _mk_chain(), checks, reasons
-        except OSError:
-            pass
+                return "SECURITY_VIOLATION", _mk_chain(), checks, reasons, "GATE_2_PRE_SOLVER_PRAVDA", "BLIND_KEY_LEAK_GATE_2", False
         g2_status = "HOLD_PRAVDA_V05_NOT_YET_PROMOTED_EXIT_78"
         checks.append({"name": "gate_2_pravda_v05_pre_gate", "threshold": "PROMOTED_V05_OR_HUMAN_OVERRIDE", "measured": g2_status, "passed": False})
         reasons.append("Gate 2 (Pravda Screen v0.5) is not yet promoted in YamRail/Drawing-Validation; self-declared receipts are locked to HOLD (78 -> 12). Use --human-override-token for interim execution.")
-        return "INCONCLUSIVE", _mk_chain(), checks, reasons
+        return "INCONCLUSIVE", _mk_chain(), checks, reasons, "GATE_2_PRE_SOLVER_PRAVDA", "PRAVDA_V05_NOT_PROMOTED_HOLD", False
 
-    if isinstance(human_override_token, str) and human_override_token.strip():
-        g2_override_fp = _redact_key_id(human_override_token.strip())
+    if isinstance(human_override_token, str) and not _is_blank(human_override_token):
+        g2_override_fp = _redact_key_id(_ascii_strip(human_override_token))
         g2_status = "HUMAN_OVERRIDE_INTERIM_V04_HOLD"
         checks.append({"name": "gate_2_pravda_v05_pre_gate", "threshold": "PROMOTED_V05_OR_HUMAN_OVERRIDE", "measured": g2_status, "passed": True})
-        return None, _mk_chain(), checks, reasons
+        return None, _mk_chain(), checks, reasons, "GATE_3_EGRESS_SIEVE", None, False
 
     g2_status = "HOLD_PRAVDA_V04_UNPROMOTED_EXIT_78"
     checks.append({"name": "gate_2_pravda_v05_pre_gate", "threshold": "PROMOTED_V05_OR_HUMAN_OVERRIDE", "measured": g2_status, "passed": False})
@@ -567,7 +637,7 @@ def _verify_gate_1_and_gate_2(
         "Gate 2 (Pravda Screen) is unpromoted (v0.4 FINDING-V04-01); blocked fail-closed with HOLD (Exit 78 -> Exit 12). "
         "Supply an explicit --human-override-token for interim execution."
     )
-    return "INCONCLUSIVE", _mk_chain(), checks, reasons
+    return "INCONCLUSIVE", _mk_chain(), checks, reasons, "GATE_2_PRE_SOLVER_PRAVDA", "PRAVDA_V04_UNPROMOTED_HOLD", False
 
 
 def _check_chain_taint(
@@ -590,20 +660,23 @@ def _check_chain_taint(
         for fl in taint_flags:
             if fl in obj and not (_is_strict_bool(obj[fl]) and obj[fl] is False):
                 taint_reasons.append(f"{label}: taint flag '{fl}'={obj[fl]!r}")
-        if "verdict" in obj and str(obj["verdict"]).upper() not in ("ACCEPT", "PASS"):
-            taint_reasons.append(f"{label}: upstream verdict={obj['verdict']!r}")
-        if "exit_code" in obj and obj["exit_code"] != 0:
-            taint_reasons.append(f"{label}: upstream exit_code={obj['exit_code']!r}")
+        if "verdict" in obj:
+            if not isinstance(obj["verdict"], str):
+                taint_reasons.append(f"{label}: upstream verdict is not a string")
+            elif _ascii_upper(obj["verdict"]) not in ("ACCEPT", "PASS"):
+                taint_reasons.append(f"{label}: upstream verdict={obj['verdict']!r}")
+        if "exit_code" in obj and not (_is_strict_int(obj["exit_code"]) and obj["exit_code"] == 0):
+            taint_reasons.append(f"{label}: upstream exit_code is not integer 0")
 
     for pr in (parent_receipt_paths or []):
         try:
-            raw = pr.read_bytes()
+            raw = read_capped(pr, MAX_RECEIPT_BYTES)
             leak_hits.extend(_scan_bytes_for_leaks(raw, f"parent:{pr.name}", forbidden_leak_keys))
             txt = raw.decode("utf-8", errors="strict")
             leak_hits.extend(_scan_text_uescapes_for_leaks(txt, f"parent:{pr.name}", forbidden_leak_keys))
             pobj = _strict_json_loads(txt)
             _inspect_dep_obj(pobj, pr.name)
-        except Exception as exc:
+        except (ReadError, ValueError, UnicodeDecodeError) as exc:
             taint_reasons.append(f"{pr.name}: unreadable or invalid parent receipt ({type(exc).__name__})")
 
     if isinstance(payload, dict) and "parent_dependencies" in payload:
@@ -615,6 +688,15 @@ def _check_chain_taint(
                 _inspect_dep_obj(dep, f"parent_dependencies[{idx}]")
 
     return len(taint_reasons) > 0, taint_reasons, leak_hits
+
+
+def _escalate(env: dict[str, Any], verdict: str, rule: str, retryable: bool) -> None:
+    """Replace the verdict of an assembled envelope and rebind the hash chain to it."""
+    env["verdict"] = verdict
+    env["exit_code"] = EXIT_CODES[verdict]
+    env["violated_rule"] = rule
+    env["retryable"] = retryable
+    env["gate_chain"] = _bind_chain(env["gate_chain"], verdict, env["exit_code"], env["evidence_artifacts"])
 
 
 def _escalate_input_leaks(
@@ -630,18 +712,14 @@ def _escalate_input_leaks(
     for item, is_evidence in [(p, False) for p in receipts if p] + [(p, True) for p in evidence]:
         p = Path(item)
         try:
-            raw = p.read_bytes()
-        except OSError:
+            raw = read_capped(p, MAX_ARTIFACT_BYTES)
+        except ReadError:
             continue
         hits.extend(_scan_bytes_for_leaks(raw, p.name, keys))
         if not is_evidence or p.suffix.lower() in (".json", ".jsonl"):
             hits.extend(_scan_text_uescapes_for_leaks(raw.decode("utf-8", errors="replace"), p.name, keys))
     if hits:
-        env["verdict"] = "SECURITY_VIOLATION"
-        env["exit_code"] = EXIT_CODES["SECURITY_VIOLATION"]
-        env["gate_chain"] = _bind_chain(
-            env["gate_chain"], env["verdict"], env["exit_code"], env["evidence_artifacts"]
-        )
+        _escalate(env, "SECURITY_VIOLATION", "BLIND_KEY_LEAK", False)
         env["checks"].append({"name": "blind_leak_guard", "threshold": 0, "measured": len(hits), "passed": False})
         env["reasons"].extend(_redact_reasons([f"Forbidden blind-evaluation key leaked: {hits}"], keys))
     return env
@@ -701,10 +779,10 @@ def _run_sieve_gate(
     early_parent_leaks: list[str] = []
     for pr in (parent_receipt_paths or []):
         try:
-            raw_pr = pr.read_bytes()
+            raw_pr = read_capped(pr, MAX_RECEIPT_BYTES)
             early_parent_leaks.extend(_scan_bytes_for_leaks(raw_pr, f"parent:{pr.name}", forbidden_leak_keys))
             early_parent_leaks.extend(_scan_text_uescapes_for_leaks(raw_pr.decode("utf-8", errors="replace"), f"parent:{pr.name}", forbidden_leak_keys))
-        except OSError:
+        except ReadError:
             pass
     if early_parent_leaks:
         return _build_envelope(
@@ -721,10 +799,13 @@ def _run_sieve_gate(
             mono_start_ns=mono_start_ns,
             child_exit_code=None,
             reasons=_redact_reasons([f"Forbidden key leaked in parent receipt: {early_parent_leaks}"], forbidden_leak_keys),
+            gate_stage="GATE_3_PARENT_LEAK_GUARD",
+            violated_rule="BLIND_KEY_LEAK_PARENT",
+            retryable=False,
         )
 
     # Enforce Gate 1 (MANDATORY geom_precheck + TOCTOU) & Gate 2 (Pravda Screen v0.5 HOLD lock) BEFORE spawning child solver
-    block_verdict, gate_chain, pre_checks, pre_reasons = _verify_gate_1_and_gate_2(
+    block_verdict, gate_chain, pre_checks, pre_reasons, blk_stage, blk_rule, blk_retry = _verify_gate_1_and_gate_2(
         geom_receipt_path=geom_receipt_path,
         input_file_path=input_file_path,
         pre_gate_receipt_path=pre_gate_receipt_path,
@@ -747,10 +828,13 @@ def _run_sieve_gate(
             child_exit_code=None,
             reasons=pre_reasons,
             gate_chain=gate_chain,
+            gate_stage=blk_stage,
+            violated_rule=blk_rule,
+            retryable=blk_retry,
         )
 
     try:
-        child_rc, stdout_bytes, stderr_bytes, timed_out = _run_subprocess_bounded(cmd, timeout_sec)
+        child_rc, stdout_bytes, stderr_bytes, timed_out, out_truncated = _run_subprocess_bounded(cmd, timeout_sec)
     except OSError as exc:
         return _build_envelope(
             gate_id=gate_id,
@@ -767,13 +851,15 @@ def _run_sieve_gate(
             child_exit_code=None,
             reasons=[f"Failed to execute isolated validator: {exc}"],
             gate_chain=gate_chain,
+            violated_rule="SUBPROCESS_SPAWN_ERROR",
+            retryable=True,
         )
 
     # DEF-03, DEF-04, DEF-B03, DEF-B04: Single-read byte hashing + raw-byte UTF-8/UTF-16 + \uXXXX unescape leak scan
     leak_hits: list[str] = []
     leak_hits.extend(_scan_bytes_for_leaks(stdout_bytes, "stdout", forbidden_leak_keys))
     leak_hits.extend(_scan_bytes_for_leaks(stderr_bytes, "stderr", forbidden_leak_keys))
-    stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+    stdout_text = _ascii_strip(stdout_bytes.decode("utf-8", errors="replace"))
     stderr_text = stderr_bytes.decode("utf-8", errors="replace")
     leak_hits.extend(_scan_text_uescapes_for_leaks(stdout_text, "stdout", forbidden_leak_keys))
     leak_hits.extend(_scan_text_uescapes_for_leaks(stderr_text, "stderr", forbidden_leak_keys))
@@ -783,8 +869,8 @@ def _run_sieve_gate(
     for ep in (evidence_paths or []):
         p = Path(ep)
         try:
-            raw_bytes = p.read_bytes()
-        except OSError:
+            raw_bytes = read_capped(p, MAX_ARTIFACT_BYTES)
+        except ReadError:
             missing_artifacts.append(str(p).replace("\\", "/"))
             continue
         evidence_artifacts.append({
@@ -822,6 +908,8 @@ def _run_sieve_gate(
             child_exit_code=child_rc,
             reasons=[f"Forbidden blind-evaluation key leaked: {leak_hits}"],
             gate_chain=gate_chain,
+            violated_rule="BLIND_KEY_LEAK",
+            retryable=False,
         )
 
     # R4-2: a declared OUT_OF_SCOPE (11) or REJECT (10) outranks an INCONCLUSIVE (12) hold.
@@ -847,6 +935,28 @@ def _run_sieve_gate(
             child_exit_code=None,
             reasons=[f"Isolated validator timed out after {timeout_sec}s (process tree terminated)"],
             gate_chain=gate_chain,
+            violated_rule="SUBPROCESS_TIMEOUT",
+            retryable=True,
+        )
+
+    if out_truncated:
+        return _build_envelope(
+            gate_id=gate_id,
+            source_skill=source_skill,
+            source_commit=source_commit,
+            adapter=adapter,
+            verdict="INCONCLUSIVE",
+            checks=pre_checks + [{"name": "child_output_within_limit", "threshold": True, "measured": False, "passed": False}],
+            validity_bounds_checked=False,
+            evidence_artifacts=evidence_artifacts,
+            retrieval_time=retrieval_time,
+            execution_time=execution_time,
+            mono_start_ns=mono_start_ns,
+            child_exit_code=None,
+            reasons=["Child output exceeded the capture limit; the child was stopped"],
+            gate_chain=gate_chain,
+            violated_rule="CHILD_OUTPUT_TOO_LARGE",
+            retryable=True,
         )
 
     if missing_artifacts:
@@ -865,6 +975,8 @@ def _run_sieve_gate(
             child_exit_code=child_rc,
             reasons=[f"Declared evidence artifacts missing or unreadable: {missing_artifacts}"],
             gate_chain=gate_chain,
+            violated_rule="MISSING_EVIDENCE_ARTIFACT",
+            retryable=True,
         )
 
     if child_rc == LEGACY_HOLD_EXIT_CODE:
@@ -883,6 +995,8 @@ def _run_sieve_gate(
             child_exit_code=child_rc,
             reasons=["Child emitted legacy HOLD exit code 78; bridged fail-closed to INCONCLUSIVE (Exit 12)"],
             gate_chain=gate_chain,
+            violated_rule="LEGACY_HOLD_EXIT_78",
+            retryable=False,
         )
 
     if parse_error is not None or not isinstance(parsed_payload, dict):
@@ -902,6 +1016,8 @@ def _run_sieve_gate(
             child_exit_code=child_rc,
             reasons=[f"Malformed or missing validator JSON output: {detail}"],
             gate_chain=gate_chain,
+            violated_rule="MALFORMED_VALIDATOR_JSON",
+            retryable=True,
         )
 
     verdict, checks, vb_checked, reasons = _evaluate_adapter(adapter, parsed_payload)
@@ -924,6 +1040,8 @@ def _run_sieve_gate(
             child_exit_code=child_rc,
             reasons=_redact_reasons([f"Forbidden key leaked in parent receipt: {parent_leaks}"], forbidden_leak_keys),
             gate_chain=gate_chain,
+            violated_rule="BLIND_KEY_LEAK_PARENT",
+            retryable=False,
         )
     if is_tainted:
         checks.append({"name": "chain_taint_free", "threshold": True, "measured": False, "passed": False})
@@ -952,22 +1070,30 @@ def _run_sieve_gate(
         child_exit_code=child_rc,
         reasons=_redact_reasons(reasons, forbidden_leak_keys),
         gate_chain=gate_chain,
+        violated_rule=None if verdict == "ACCEPT" else verdict,
+        retryable=verdict in ("REJECT", "OUT_OF_SCOPE", "INCONCLUSIVE"),
     )
 
 
 def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
     rendered = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(target.suffix + ".tmp")
-    try:
-        tmp.write_text(rendered, encoding="utf-8")
-        tmp.replace(target)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    from yr_common import utf8_lossy
+
+    write_atomic(target, utf8_lossy(rendered))
+
+
+def _is_windows_shell_script(cmd0: str) -> bool:
+    return os.name == "nt" and cmd0.lower().endswith((".bat", ".cmd"))
+
+
+def _strict_i64(text: str) -> int:
+    """Parse like Rust's i64::from_str: optional sign, ASCII digits only, 64-bit range."""
+    if re.fullmatch(r"[+-]?[0-9]+", text) is None:
+        raise argparse.ArgumentTypeError(f"invalid integer value '{text}'")
+    value = int(text)
+    if not -(1 << 63) <= value < (1 << 63):
+        raise argparse.ArgumentTypeError(f"integer value '{text}' is out of range")
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -981,62 +1107,36 @@ def main(argv: list[str] | None = None) -> int:
 
     mono_start_ns = time.monotonic_ns()
     now_iso = _utc_now_iso()
-    ap = argparse.ArgumentParser(
+    ap = UsageErrorParser(
         description="SIEVE deterministic gate wrapper (sieve.gate.v1). Pass child command after '--'."
     )
     ap.add_argument("--gate-id", required=True, help="Unique gate execution ID")
     ap.add_argument("--source-skill", required=True, help="Upstream skill identifier")
     ap.add_argument("--source-commit", required=True, help="Pinned upstream commit SHA")
     ap.add_argument("--adapter", choices=ADAPTERS, default="generic_json", help="Deterministic validator adapter")
-    ap.add_argument("--timeout", type=int, default=30, help=f"Hard subprocess timeout in seconds (1..{MAX_TIMEOUT_SEC})")
-    ap.add_argument("--evidence-artifact", action="append", default=[], help="Evidence file path to SHA-256 bind (repeatable)")
+    ap.add_argument("--timeout", type=_strict_i64, default=30, help=f"Hard subprocess timeout in seconds (1..{MAX_TIMEOUT_SEC})")
+    from yr_common import nonempty_path
+
+    ap.add_argument("--evidence-artifact", action="append", type=nonempty_path, default=[], help="Evidence file path to SHA-256 bind (repeatable)")
     ap.add_argument("--forbidden-key", action="append", default=[], help="Additional blind-eval forbidden leak key (repeatable)")
-    ap.add_argument("--geom-receipt", help="Mandatory Gate 1 (geom_precheck.py) receipt JSON to bind into cryptographic hash chain")
-    ap.add_argument("--input-file", help="Optional raw input file path for Gate 3 TOCTOU SHA-256 re-verification against Gate 1")
-    ap.add_argument("--pre-gate-receipt", help="Optional Gate 2 (Pravda Screen v0.5+) receipt JSON")
+    ap.add_argument("--geom-receipt", type=nonempty_path, help="Mandatory Gate 1 (geom_precheck.py) receipt JSON to bind into cryptographic hash chain")
+    ap.add_argument("--input-file", type=nonempty_path, help="Raw input file path for Gate 3 TOCTOU SHA-256 re-verification against Gate 1")
+    ap.add_argument("--pre-gate-receipt", type=nonempty_path, help="Optional Gate 2 (Pravda Screen v0.5+) receipt JSON")
     ap.add_argument("--human-override-token", help="Explicit human override token while Pravda Screen v0.4 is unpromoted")
-    ap.add_argument("--parent-receipt", action="append", default=[], help="Upstream receipt JSON for TC-COMB-03 taint propagation (repeatable)")
-    ap.add_argument("--json-out", help="Optional path to write sieve.gate.v1 receipt JSON")
+    ap.add_argument("--parent-receipt", action="append", type=nonempty_path, default=[], help="Upstream receipt JSON for TC-COMB-03 taint propagation (repeatable)")
+    ap.add_argument("--json-out", type=nonempty_path, help="Optional path to write sieve.gate.v1 receipt JSON")
     ap.add_argument("child_cmd", nargs=argparse.REMAINDER, help="Child command after '--'")
     args = ap.parse_args(argv)
+    _raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if args.child_cmd and "--" not in _raw_argv:
+        ap.error("the child command must follow '--'")
 
     json_out_path = Path(args.json_out) if args.json_out else None
     evidence_paths = [Path(p) for p in args.evidence_artifact]
+    forbidden = tuple(DEFAULT_FORBIDDEN_LEAK_MARKERS) + tuple(args.forbidden_key)
 
-    def _emit_fail_closed(reason: str, write_out: bool = True) -> int:
-        env = _build_envelope(
-            gate_id=args.gate_id,
-            source_skill=args.source_skill,
-            source_commit=args.source_commit,
-            adapter=args.adapter,
-            verdict="INCONCLUSIVE",
-            checks=[{"name": "gate_runtime_boundary", "threshold": "OK", "measured": "FAIL_CLOSED", "passed": False}],
-            validity_bounds_checked=False,
-            evidence_artifacts=[],
-            retrieval_time=now_iso,
-            execution_time=now_iso,
-            mono_start_ns=mono_start_ns,
-            child_exit_code=None,
-            reasons=[reason],
-        )
-        _escalate_input_leaks(
-            env,
-            list(args.parent_receipt) + [args.geom_receipt, args.pre_gate_receipt],
-            evidence_paths,
-            DEFAULT_FORBIDDEN_LEAK_MARKERS + tuple(args.forbidden_key),
-        )
-        if write_out and json_out_path is not None:
-            try:
-                _atomic_write_json(json_out_path, env)
-            except OSError:
-                pass
-        print(json.dumps(env, ensure_ascii=False, indent=2, allow_nan=False))
-        return env["exit_code"]
-
-    # DEF-06, DEF-A01, DEF-B06 & TC-COMB-04:
-    # Detect --json-out collision against ANY input/evidence/receipt path WITHOUT writing to disk!
-    # Under TC-COMB-04 monotonic precedence (13 > 11 > 10 > 12 > 0), still execute run_sieve_gate
-    # with write_out_allowed=False so SECURITY_VIOLATION (13) wins over collision (12) while preserving original bytes.
+    # Collision guard (DEF-06, DEF-A01, DEF-B06, TC-COMB-04): --json-out must never alias any
+    # input, receipt or evidence file (same path, hard link, symlink or junction).
     protected_inputs = list(evidence_paths)
     if args.geom_receipt:
         protected_inputs.append(Path(args.geom_receipt))
@@ -1048,22 +1148,16 @@ def main(argv: list[str] | None = None) -> int:
         protected_inputs.append(Path(pr))
 
     collision_detected = False
+    hostile_out: str | None = None
+    write_failed: str | None = None
     write_out_allowed = json_out_path is not None
     if json_out_path is not None:
-        resolved_out = json_out_path.resolve()
-        resolved_tmp = json_out_path.with_suffix(json_out_path.suffix + ".tmp").resolve()
-        for ep in protected_inputs:
-            ep_res = ep.resolve()
-            same = (ep_res == resolved_out) or (ep_res == resolved_tmp)
-            if not same and ep.exists() and json_out_path.exists():
-                try:
-                    same = os.path.samefile(ep, json_out_path)
-                except OSError:
-                    same = False
-            if same:
-                collision_detected = True
-                write_out_allowed = False
-                break
+        hostile_out = hostile_reason(json_out_path)
+        if hostile_out is not None:
+            write_out_allowed = False
+        elif any(paths_alias(ep, json_out_path) for ep in protected_inputs):
+            collision_detected = True
+            write_out_allowed = False
         if write_out_allowed:
             try:
                 _atomic_write_json(
@@ -1082,18 +1176,95 @@ def main(argv: list[str] | None = None) -> int:
                         mono_start_ns=mono_start_ns,
                         child_exit_code=None,
                         reasons=["Non-ACCEPT sentinel written prior to execution"],
+                        violated_rule="SENTINEL_IN_PROGRESS",
+                        retryable=True,
                     ),
                 )
             except OSError as exc:
-                return _emit_fail_closed(f"Failed to initialize --json-out sentinel: {exc}", write_out=False)
+                write_failed = str(exc)
+                write_out_allowed = False
+
+    def _finish(env: dict[str, Any]) -> int:
+        """Apply the precedence rules, write the receipt (never silently), print, return the exit code."""
+        _escalate_input_leaks(
+            env,
+            list(args.parent_receipt) + [args.geom_receipt, args.pre_gate_receipt],
+            evidence_paths,
+            forbidden,
+        )
+        if hostile_out is not None:
+            env["checks"].append({"name": "json_out_safe_path", "threshold": True, "measured": False, "passed": False})
+            env["reasons"].append(f"--json-out refused: {hostile_out}")
+            if env["verdict"] != "SECURITY_VIOLATION":
+                _escalate(env, "SECURITY_VIOLATION", "JSON_OUT_HOSTILE_PATH", False)
+        if collision_detected:
+            env["checks"].append({"name": "json_out_no_collision", "threshold": True, "measured": False, "passed": False})
+            env["reasons"].append("Entry guard blocked --json-out write due to collision with protected input/evidence")
+            if env["verdict"] == "ACCEPT":
+                _escalate(env, "INCONCLUSIVE", "JSON_OUT_COLLISION", True)
+        write_err = write_failed
+        if write_out_allowed and json_out_path is not None:
+            try:
+                _atomic_write_json(json_out_path, env)
+            except OSError as exc:
+                write_err = str(exc)
+        if write_err is not None:
+            # Never silent: a receipt that could not be written cannot back an ACCEPT.
+            print(f"[ERROR] --json-out receipt not written: {write_err}", file=sys.stderr)
+            env["checks"].append({"name": "json_out_written", "threshold": True, "measured": False, "passed": False})
+            env["reasons"].append(f"--json-out receipt could not be written: {write_err}")
+            if env["verdict"] == "ACCEPT":
+                _escalate(env, "INCONCLUSIVE", "JSON_OUT_WRITE_FAILED", True)
+        print(json.dumps(env, ensure_ascii=False, indent=2, allow_nan=False))
+        return int(env["exit_code"])
+
+    def _entry_guard(rule: str, checks: list[dict[str, Any]], reason: str) -> int:
+        env = _build_envelope(
+            gate_id=args.gate_id,
+            source_skill=args.source_skill,
+            source_commit=args.source_commit,
+            adapter=args.adapter,
+            verdict="INCONCLUSIVE",
+            checks=checks,
+            validity_bounds_checked=False,
+            evidence_artifacts=[],
+            retrieval_time=now_iso,
+            execution_time=now_iso,
+            mono_start_ns=mono_start_ns,
+            child_exit_code=None,
+            reasons=[reason],
+            gate_stage="ENTRY_GUARD",
+            violated_rule=rule,
+            retryable=True,
+        )
+        return _finish(env)
 
     cmd = list(args.child_cmd)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
-    if not cmd:
-        return _emit_fail_closed("Missing child command after '--'", write_out=write_out_allowed)
 
-    forbidden = tuple(DEFAULT_FORBIDDEN_LEAK_MARKERS) + tuple(args.forbidden_key)
+    # Entry guards (same order and rules as the Rust implementation)
+    if _is_blank(args.gate_id) or _is_blank(args.source_skill) or _is_blank(args.source_commit):
+        return _entry_guard(
+            "INVALID_ARGUMENT",
+            [{"name": "identity_arguments_non_blank", "threshold": True, "measured": False, "passed": False}],
+            "gate_id, source_skill and source_commit must be non-blank",
+        )
+    if args.timeout <= 0 or args.timeout > MAX_TIMEOUT_SEC:
+        return _entry_guard(
+            "INVALID_TIMEOUT",
+            [{"name": "timeout_bounds", "threshold": "1..300", "measured": args.timeout, "passed": False}],
+            f"timeout_sec must be in 1..={MAX_TIMEOUT_SEC}, got {args.timeout}",
+        )
+    if not cmd:
+        return _entry_guard("MISSING_CHILD_CMD", [], "Missing child command after '--'")
+    if any(a == "" for a in cmd) or _is_windows_shell_script(cmd[0]):
+        return _entry_guard(
+            "INVALID_CHILD_CMD",
+            [{"name": "child_cmd_well_formed", "threshold": True, "measured": False, "passed": False}],
+            "Child command must be non-empty strings and must not be a Windows shell script (.bat/.cmd)",
+        )
+
     try:
         receipt = run_sieve_gate(
             gate_id=args.gate_id,
@@ -1110,23 +1281,13 @@ def main(argv: list[str] | None = None) -> int:
             human_override_token=args.human_override_token,
             parent_receipt_paths=[Path(p) for p in args.parent_receipt],
         )
-        if collision_detected:
-            receipt["checks"].append({"name": "json_out_no_collision", "threshold": True, "measured": False, "passed": False})
-            receipt["reasons"].append(f"Entry guard blocked --json-out write due to collision with protected input/evidence: {json_out_path}")
-            # Monotonic precedence: 13 > 11 > 10 > 12 > 0
-            if receipt["verdict"] == "ACCEPT":
-                receipt["verdict"] = "INCONCLUSIVE"
-                receipt["exit_code"] = EXIT_CODES["INCONCLUSIVE"]
-                receipt["gate_chain"] = _bind_chain(
-                    receipt["gate_chain"], receipt["verdict"], receipt["exit_code"], receipt["evidence_artifacts"]
-                )
-        rendered = json.dumps(receipt, ensure_ascii=False, indent=2, allow_nan=False)
-        if write_out_allowed and json_out_path is not None:
-            _atomic_write_json(json_out_path, receipt)
-        print(rendered)
-        return int(receipt["exit_code"])
-    except Exception as exc:
-        return _emit_fail_closed(f"Unhandled gate error ({type(exc).__name__}): {exc}", write_out=write_out_allowed)
+        return _finish(receipt)
+    except Exception as exc:  # fail-closed main() boundary
+        return _entry_guard(
+            "UNHANDLED_GATE_ERROR",
+            [{"name": "gate_runtime_boundary", "threshold": "OK", "measured": "FAIL_CLOSED", "passed": False}],
+            f"Unhandled gate error ({type(exc).__name__}): {exc}",
+        )
 
 
 if __name__ == "__main__":

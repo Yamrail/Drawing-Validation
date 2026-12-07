@@ -4,7 +4,7 @@
 Verifies 100% parity (exit_code, dxf_profile, checks, and reasons) between Python reference
 (`python/geom_precheck.py`) and Rust single binary
 (`rust/dxf-gate/target/release/dxf-gate.exe`) across:
-  - Kobe City official real DXF corpus (SET_A 4 files, SET_B1 4 files, SET_B2 4 files) if present
+  - An optional local real-drawing corpus (SET_A / SET_B1 / SET_B2), used only if the owner stages it locally; none is distributed
   - Synthetic full-era matrix (MC0.0 -> AC1032), VPORT gc65 exemption, LTYPE gc72=65,
     Binary DXF valid vs sentinel-only vs garbage, mixed CP932+UTF-8, ambiguous 3-byte CP932,
     strict ASCII group-code / i32 / trim / empty $DWGCODEPAGE parity, OUT_OF_SCOPE sole-failure
@@ -96,17 +96,17 @@ def main() -> int:
     require(RS_BIN.is_file(), f"Missing Rust binary: {RS_BIN}")
     total_cases = 0
 
-    # 1. Real Kobe City DXF sets (if staged locally in Stage 2 raw_corpus)
-    if (S2_RAW / "SET_A_KOBE_RAW_DXF").is_dir():
-        print("=== SECTION 1: KOBE CITY REAL DXF SETS (SET_A / SET_B1 / SET_B2) ===")
-        for p in sorted((S2_RAW / "SET_A_KOBE_RAW_DXF").glob("*.dxf")):
-            assert_dxf_parity(f"KOBE_SET_A_{p.stem}", p, 0, "DXF-P1-CODEPAGE", "cp932", bench_n=20)
+    # 1. Optional real-drawing sets (only if staged locally in raw_corpus; never distributed)
+    if (S2_RAW / "SET_A_RAW_DXF").is_dir():
+        print("=== SECTION 1: OPTIONAL LOCAL REAL-DRAWING SETS (SET_A / SET_B1 / SET_B2) ===")
+        for p in sorted((S2_RAW / "SET_A_RAW_DXF").glob("*.dxf")):
+            assert_dxf_parity(f"LOCAL_SET_A_{p.stem}", p, 0, "DXF-P1-CODEPAGE", "cp932", bench_n=20)
             total_cases += 1
         for p in sorted((S2_RAW / "SET_B1_UTF8_ONLY_DXF").glob("*.dxf")):
-            assert_dxf_parity(f"KOBE_SET_B1_{p.stem}", p, 10, "DXF-P1-CODEPAGE", "cp932", bench_n=20, show_reasons=True)
+            assert_dxf_parity(f"LOCAL_SET_B1_{p.stem}", p, 10, "DXF-P1-CODEPAGE", "cp932", bench_n=20, show_reasons=True)
             total_cases += 1
         for p in sorted((S2_RAW / "SET_B2_FULLY_NORMALIZED_DXF").glob("*.dxf")):
-            assert_dxf_parity(f"KOBE_SET_B2_{p.stem}", p, 10, "DXF-P1-CODEPAGE", "cp932", bench_n=20, show_reasons=True)
+            assert_dxf_parity(f"LOCAL_SET_B2_{p.stem}", p, 10, "DXF-P1-CODEPAGE", "cp932", bench_n=20, show_reasons=True)
             total_cases += 1
 
     # 2. Synthetic full-era & adversarial DXF matrix
