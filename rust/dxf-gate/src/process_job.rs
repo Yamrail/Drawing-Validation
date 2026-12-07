@@ -5,8 +5,10 @@
 //! (preventing pipe deadlocks), and closes the Job handle on BOTH normal exit AND
 //! timeout so the Windows kernel terminates all orphan grandchildren immediately.
 
+use crate::pathguard::MAX_CHILD_OUTPUT_BYTES;
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,21 @@ pub struct RunOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub timed_out: bool,
+    /// Child output exceeded `MAX_CHILD_OUTPUT_BYTES`; the child was stopped and the capture is a prefix.
+    pub output_truncated: bool,
+}
+
+fn file_len(p: &Path) -> u64 {
+    fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Read at most `MAX_CHILD_OUTPUT_BYTES` from the start of a capture file.
+fn read_head(p: &Path) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Ok(f) = File::open(p) {
+        let _ = f.take(MAX_CHILD_OUTPUT_BYTES).read_to_end(&mut buf);
+    }
+    buf
 }
 
 fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
@@ -24,9 +41,16 @@ fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = base.join(format!("{}_{}_{}", prefix, pid, nanos));
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create temp dir: {}", e))?;
-    Ok(dir)
+    // Exclusive creation (fails if the name exists, e.g. a pre-planted link) with a bounded retry.
+    for attempt in 0..16u32 {
+        let dir = base.join(format!("{}_{}_{}_{}", prefix, pid, nanos, attempt));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create temp dir: {}", e)),
+        }
+    }
+    Err("Failed to create temp dir: name collisions".to_string())
 }
 
 #[cfg(windows)]
@@ -116,7 +140,7 @@ pub fn run_subprocess_isolated(cmd: &[String], timeout_sec: u64) -> Result<RunOu
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let (exit_code, timed_out) = {
+    let (exit_code, timed_out, truncated) = {
         #[cfg(windows)]
         let job = win_job::JobGuard::new()?;
 
@@ -136,6 +160,7 @@ pub fn run_subprocess_isolated(cmd: &[String], timeout_sec: u64) -> Result<RunOu
 
         let deadline = Instant::now() + Duration::from_secs(timeout_sec);
         let mut timed_out = false;
+        let mut truncated = false;
         let mut exit_code: Option<i32> = None;
 
         loop {
@@ -145,6 +170,14 @@ pub fn run_subprocess_isolated(cmd: &[String], timeout_sec: u64) -> Result<RunOu
                     break;
                 }
                 Ok(None) => {
+                    if file_len(&out_path) > MAX_CHILD_OUTPUT_BYTES
+                        || file_len(&err_path) > MAX_CHILD_OUTPUT_BYTES
+                    {
+                        truncated = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
                     if Instant::now() >= deadline {
                         timed_out = true;
                         let _ = child.kill();
@@ -162,19 +195,23 @@ pub fn run_subprocess_isolated(cmd: &[String], timeout_sec: u64) -> Result<RunOu
             }
         }
         // Dropping `job` here immediately reaps ALL orphan grandchildren on BOTH normal exit AND timeout!
-        (exit_code, timed_out)
+        (exit_code, timed_out, truncated)
     };
 
     // Brief yield on Windows so kernel releases redirected file handles from reaped grandchildren
     std::thread::sleep(Duration::from_millis(30));
-    let stdout = fs::read(&out_path).unwrap_or_default();
-    let stderr = fs::read(&err_path).unwrap_or_default();
+    let truncated = truncated
+        || file_len(&out_path) > MAX_CHILD_OUTPUT_BYTES
+        || file_len(&err_path) > MAX_CHILD_OUTPUT_BYTES;
+    let stdout = read_head(&out_path);
+    let stderr = read_head(&err_path);
     let _ = fs::remove_dir_all(&tmp_dir);
 
     Ok(RunOutput {
-        exit_code: if timed_out { None } else { exit_code },
+        exit_code: if timed_out || truncated { None } else { exit_code },
         stdout,
         stderr,
         timed_out,
+        output_truncated: truncated,
     })
 }

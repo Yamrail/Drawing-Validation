@@ -53,17 +53,69 @@ _FORBIDDEN_COMMON_CHARS = frozenset('<>/"\\:;?*|,=`')
 _FORBIDDEN_R12_EXTRA_CHARS = frozenset("~ ")
 
 
+# $DWGCODEPAGE declaration classes (identical in the Rust implementation):
+#   ABSENT        - no value (absent or empty)
+#   CP932         - an exact member of _CP932_NAMES
+#   UNRECOGNIZED  - non-ASCII, or mentions 932 / SJIS / SHIFT / JIS without being an exact member
+#   OTHER         - any other ASCII value (decoded as a single-byte Windows code page)
+_CP932_NAMES = frozenset(
+    {
+        "ANSI_932", "DOS932", "CP932", "MS932", "WINDOWS-31J",
+        "SJIS", "SHIFT_JIS", "SHIFT-JIS", "SHIFTJIS", "X-SJIS",
+    }
+)
+
+
+def _classify_dwgcodepage(dwgcodepage: str | None) -> str:
+    if not dwgcodepage:
+        return "ABSENT"
+    up = "".join(chr(ord(c) - 32) if "a" <= c <= "z" else c for c in dwgcodepage)
+    if up in _CP932_NAMES:
+        return "CP932"
+    if not up.isascii():
+        return "UNRECOGNIZED"
+    if "932" in up or "SJIS" in up or "SHIFT" in up or "JIS" in up:
+        return "UNRECOGNIZED"
+    return "OTHER"
+
+
 def _resolve_symbol_codepage(profile_id: str, dwgcodepage: str | None) -> str:
     if profile_id == "DXF-P2-UTF8":
         return "utf-8"
-    if dwgcodepage:
-        up = dwgcodepage.upper()
-        if ("932" in up) or ("SJIS" in up) or ("SHIFT" in up):
-            return "cp932"
+    decl = _classify_dwgcodepage(dwgcodepage)
+    if decl in ("CP932", "UNRECOGNIZED"):
+        return "cp932"
+    if decl == "OTHER":
         return "cp1252"
     if profile_id == "DXF-P1-CODEPAGE":
         return "cp932"
     return "cp1252"
+
+
+def _decode_cp932_strict(raw: bytes) -> str:
+    """Strict CP932 decode with the same acceptance set as the Rust implementation.
+
+    Python's `cp932` codec maps the single bytes 0xA0 and 0xFD-0xFF to private-use code points;
+    the WHATWG Shift_JIS decoder used by the Rust implementation rejects them. Reject them here.
+    Two-byte sequences are identical in both decoders (checked exhaustively over all 11,280
+    lead/trail pairs).
+    """
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        b0 = raw[i]
+        if b0 < 0x80 or b0 == 0x80 or 0xA1 <= b0 <= 0xDF:
+            out.append(bytes([b0]).decode("cp932"))
+            i += 1
+        elif (0x81 <= b0 <= 0x9F) or (0xE0 <= b0 <= 0xFC):
+            if i + 1 >= n:
+                raise UnicodeDecodeError("cp932", raw, i, n, "truncated")
+            out.append(raw[i:i + 2].decode("cp932"))
+            i += 2
+        else:
+            raise UnicodeDecodeError("cp932", raw, i, i + 1, "undefined single byte")
+    return "".join(out)
 
 
 def _is_r12_strict_symbol_rules(profile_id: str, acadver: str | None) -> bool:
@@ -79,7 +131,7 @@ def _decode_symbol_bytes(raw: bytes, cp: str) -> tuple[str | None, str | None]:
         if cp == "utf-8":
             return raw.decode("utf-8", errors="strict"), None
         if cp == "cp932":
-            return raw.decode("cp932", errors="strict"), None
+            return _decode_cp932_strict(raw), None
         return raw.decode("cp1252", errors="strict"), None
     except UnicodeDecodeError:
         label = {"utf-8": "UTF-8", "cp932": "CP932", "cp1252": "CP1252"}[cp]
@@ -292,6 +344,7 @@ def validate_dxf_by_version_profile(raw: bytes) -> dict[str, Any]:
     acadver: str | None = None
     duplicate_acadver = False
     dwgcodepage: str | None = None
+    duplicate_dwgcodepage = False
     insunits_present = False
     insunits_outside_header = False
     illegal_tables_gc65_line: int | None = None
@@ -392,7 +445,10 @@ def validate_dxf_by_version_profile(raw: bytes) -> dict[str, Any]:
                         acadver = val_trim_upper
             elif current_header_var == "$DWGCODEPAGE" and code == 3:
                 if val_trim_upper:
-                    dwgcodepage = val_trim_upper
+                    if dwgcodepage is not None:
+                        duplicate_dwgcodepage = True
+                    else:
+                        dwgcodepage = val_trim_upper
             elif current_header_var == "$INSUNITS" and code == 70:
                 insunits_present = True
             elif current_header_var == "$CLAYER" and code == 8 and val_b:
@@ -506,6 +562,10 @@ def validate_dxf_by_version_profile(raw: bytes) -> dict[str, Any]:
     if duplicate_acadver:
         reasons.append("Duplicate $ACADVER declaration detected in HEADER section")
 
+    checks.append({"name": "dxf_no_duplicate_dwgcodepage", "passed": not duplicate_dwgcodepage})
+    if duplicate_dwgcodepage:
+        reasons.append("Duplicate $DWGCODEPAGE declaration detected in HEADER section")
+
     checks.append({"name": "dxf_no_nan_inf_coords", "passed": nan_inf_coord_line is None})
     if nan_inf_coord_line is not None:
         reasons.append(f"Non-finite coordinate value (NAN/INF) detected at line {nan_inf_coord_line}")
@@ -551,12 +611,24 @@ def validate_dxf_by_version_profile(raw: bytes) -> dict[str, Any]:
 
     elif profile_id == "DXF-P1-CODEPAGE":
         cp = dwgcodepage if dwgcodepage else "ANSI_1252"
-        is_cp932 = ("932" in cp) or ("SJIS" in cp) or ("SHIFT" in cp)
+        decl = _classify_dwgcodepage(dwgcodepage)
+        is_cp932 = decl == "CP932"
         effective_encoding = "cp932" if is_cp932 else cp.lower()
 
         checks.append({"name": "dxf_p1_no_utf8_bom", "passed": not has_utf8_bom})
         if has_utf8_bom:
             reasons.append("UTF-8 BOM rejected in DXF-P1-CODEPAGE profile")
+
+        checks.append({"name": "dxf_p1_dwgcodepage_recognized", "passed": decl != "UNRECOGNIZED"})
+        if decl == "UNRECOGNIZED":
+            reasons.append(
+                f"Unrecognized $DWGCODEPAGE value '{cp}' (non-ASCII or an inexact CP932-family name)"
+            )
+        elif decl == "ABSENT":
+            advisories.append(
+                "$DWGCODEPAGE absent: encoding undeclared; CP932 byte validation not run, "
+                "symbol names decoded as CP932"
+            )
 
         if is_cp932:
             bad_off = _validate_cp932_bytes(body)

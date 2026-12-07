@@ -12,7 +12,6 @@
 use crate::strict_json::strict_parse_json;
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::fs;
 use std::path::Path;
 
 const MAX_MC_SAMPLES: u64 = 100_000;
@@ -54,7 +53,8 @@ enum LoadErr {
 }
 
 fn load_input_object(path: &Path) -> Result<serde_json::Map<String, Value>, LoadErr> {
-    let raw = fs::read(path).map_err(|e| LoadErr::InvalidJson(format!("Failed to read input: {}", e)))?;
+    let raw = crate::pathguard::read_capped(path, crate::pathguard::MAX_JSON_BYTES)
+        .map_err(|e| LoadErr::InvalidJson(format!("Failed to read input: {}", e.describe())))?;
     let txt = std::str::from_utf8(&raw)
         .map_err(|_| LoadErr::InvalidJson("Input is not valid UTF-8".to_string()))?;
     match strict_parse_json(txt) {

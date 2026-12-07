@@ -240,7 +240,7 @@ def main() -> int:
         assert_parity("TC-REP-OK-05-POST", ok5_out, 0, True)
         print(f"[PASS][TC-REP-OK-05] TEXT GC 1 'S=1/100 ~ L=5.0m' untouched byte-for-byte")
 
-        # TC-REP-OK-06: Empty LTYPE GC 6 in BLOCKS/ARC (YOKAI-AO-04) -> Exit 10 before, BYLAYER after
+        # TC-REP-OK-06: Empty LTYPE GC 6 in BLOCKS/ARC -> Exit 10 before, BYLAYER after
         ok6_in = td / "ok6_in.dxf"
         ok6_out = td / "ok6_out.dxf"
         ok6_in.write_bytes(make_r12_dxf(
@@ -252,7 +252,7 @@ def main() -> int:
         assert_parity("TC-REP-OK-06-POST", ok6_out, 0, True)
         print(f"[PASS][TC-REP-OK-06] Empty LTYPE GC 6 repaired -> 'BYLAYER' (100% parity)")
 
-        # === Sonnet Audit F-01..F-06 Regression Tests ===
+        # === Review findings F-01..F-06 regression tests ===
         # F-01: DIMENSION GC 2/3, HEADER $CLAYER, XDATA 1001/1003 propagation
         f01_in = td / "f01_in.dxf"
         f01_out = td / "f01_out.dxf"

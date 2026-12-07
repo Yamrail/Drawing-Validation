@@ -2,10 +2,10 @@
 //! 100% Golden Parity with `python/geom_precheck.py`.
 
 use crate::dxf_profile::validate_dxf_by_version_profile;
+use crate::pathguard::{hostile_reason, paths_alias, read_capped, write_atomic, MAX_INPUT_BYTES, MAX_JSON_BYTES};
 use crate::strict_json::{sha256_hex, strict_parse_json};
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::fs;
 use std::path::Path;
 
 pub const GEOM_PRECHECK_SCHEMA: &str = "yamrail.geom_precheck.v1";
@@ -76,9 +76,10 @@ pub fn run_geom_precheck(input_path: &Path, kind: &str, json_out: Option<&Path>)
     let t_start = Utc::now().to_rfc3339();
     let norm_path = input_path.to_string_lossy().replace('\\', "/");
 
-    let raw = match fs::read(input_path) {
+    let raw = match read_capped(input_path, MAX_INPUT_BYTES) {
         Ok(b) => b,
         Err(e) => {
+            let e = e.describe();
             let t_end = Utc::now().to_rfc3339();
             let rec = json!({
                 "schema": GEOM_PRECHECK_SCHEMA,
@@ -100,8 +101,7 @@ pub fn run_geom_precheck(input_path: &Path, kind: &str, json_out: Option<&Path>)
                 "human_gate": "NOT_EXECUTED",
                 "external_effect_allowed": false
             });
-            println!("{}", serde_json::to_string_pretty(&rec).unwrap_or_default());
-            return 12;
+            return finish_geom(rec, 12, input_path, json_out);
         }
     };
 
@@ -161,7 +161,7 @@ pub fn run_geom_precheck(input_path: &Path, kind: &str, json_out: Option<&Path>)
                     );
                     if !ok {
                         reasons.push(format!(
-                            "Binary STL invalid size (n_tri={}, bytes={}, expected={})",
+                            "Binary STL invalid triangle count/size (n_tri={}, bytes={}, expected={})",
                             n_tri,
                             raw.len(),
                             expected
@@ -171,7 +171,13 @@ pub fn run_geom_precheck(input_path: &Path, kind: &str, json_out: Option<&Path>)
             }
             _ => {
                 if let Some(txt) = check_text_hygiene(&raw, &mut checks, &mut reasons) {
-                    if eff_kind == "json" {
+                    if eff_kind == "json" && raw.len() as u64 > MAX_JSON_BYTES {
+                        checks.push(json!({"name": "strict_json_parse", "passed": false}));
+                        reasons.push(format!(
+                            "Strict JSON validation failed: JSON input exceeds the {} byte limit",
+                            MAX_JSON_BYTES
+                        ));
+                    } else if eff_kind == "json" {
                         match strict_parse_json(&txt) {
                             Ok(_) => checks.push(json!({"name": "strict_json_parse", "passed": true})),
                             Err(e) => {
@@ -198,11 +204,11 @@ pub fn run_geom_precheck(input_path: &Path, kind: &str, json_out: Option<&Path>)
                             reasons.push("STEP missing ISO-10303-21 header/footer".to_string());
                         }
                         if !has_unit {
-                            reasons.push("STEP missing unit declaration".to_string());
+                            reasons.push("STEP missing unit declaration (SI_UNIT/LENGTH_UNIT/CONVERSION_BASED_UNIT)".to_string());
                         }
                         if !has_solid || open_only {
                             reasons.push(
-                                "STEP missing MANIFOLD_SOLID_BREP/CLOSED_SHELL (non-manifold)"
+                                "STEP missing MANIFOLD_SOLID_BREP/CLOSED_SHELL (possible non-manifold / open shell)"
                                     .to_string(),
                             );
                         }
@@ -248,21 +254,57 @@ pub fn run_geom_precheck(input_path: &Path, kind: &str, json_out: Option<&Path>)
         rec["dxf_profile"] = dp;
     }
 
-    let rendered = serde_json::to_string_pretty(&rec).unwrap_or_default();
+    finish_geom(rec, exit_code, input_path, json_out)
+}
+
+/// Apply the `--json-out` guards (hostile path -> 13, collision / write failure -> 12 unless a
+/// worse code already stands), print the record and return the exit code. Used for every outcome,
+/// including an unreadable input, so the precedence is the same in all paths.
+fn finish_geom(mut rec: Value, exit_code: i32, input_path: &Path, json_out: Option<&Path>) -> i32 {
+    let mut final_rc = exit_code;
     if let Some(out_p) = json_out {
-        let same = fs::canonicalize(out_p).ok() == fs::canonicalize(input_path).ok()
-            && fs::canonicalize(input_path).is_ok();
-        if same || out_p == input_path {
-            eprintln!("[ERROR] --json-out cannot collide with input_file");
-            return 12;
+        let mut hostile = false;
+        let mut note: Option<(&'static str, &'static str, String)> = None;
+        if let Some(why) = hostile_reason(out_p) {
+            hostile = true;
+            note = Some(("GEOM_OUT_HOSTILE_PATH", "json_out_safe_path", format!("--json-out refused: {}", why)));
+        } else if paths_alias(out_p, input_path) {
+            note = Some((
+                "JSON_OUT_COLLISION",
+                "json_out_no_collision",
+                "--json-out must not alias the input file (same path, hard link, symlink or junction)".to_string(),
+            ));
+        } else {
+            let rendered = serde_json::to_string_pretty(&rec).unwrap_or_default();
+            if let Err(e) = write_atomic(out_p, format!("{}\n", rendered).as_bytes()) {
+                note = Some(("JSON_OUT_WRITE_FAILED", "json_out_written", format!("--json-out receipt could not be written: {}", e)));
+            }
         }
-        if let Some(parent) = out_p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if fs::write(out_p, format!("{}\n", rendered)).is_err() {
-            return 12;
+        if let Some((rule, check, reason)) = note {
+            eprintln!("[ERROR] {}", reason);
+            if let Some(arr) = rec.get_mut("checks").and_then(|v| v.as_array_mut()) {
+                arr.push(json!({"name": check, "passed": false}));
+            }
+            if let Some(arr) = rec.get_mut("reasons").and_then(|v| v.as_array_mut()) {
+                arr.push(json!(reason));
+            }
+            if hostile {
+                rec["geom_precheck_status"] = json!("ERROR");
+                rec["verdict"] = json!("SECURITY_VIOLATION");
+                rec["exit_code"] = json!(13);
+                rec["violated_rule"] = json!(rule);
+                rec["retryable"] = json!(false);
+                final_rc = 13;
+            } else if final_rc == 0 {
+                rec["geom_precheck_status"] = json!("ERROR");
+                rec["verdict"] = json!("INCONCLUSIVE");
+                rec["exit_code"] = json!(12);
+                rec["violated_rule"] = json!(rule);
+                rec["retryable"] = json!(true);
+                final_rc = 12;
+            }
         }
     }
-    println!("{}", rendered);
-    exit_code
+    println!("{}", serde_json::to_string_pretty(&rec).unwrap_or_default());
+    final_rc
 }

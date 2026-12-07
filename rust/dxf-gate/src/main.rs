@@ -1,10 +1,12 @@
-//! `dxf-gate` — YamRail / SIEVE Rust Edition Single-Binary SLM Capability Extension Unit.
+//! `dxf-gate` — YamRail / SIEVE Rust edition single-binary DXF quarantine gate.
 
 mod calc;
 mod dxf_profile;
 mod dxf_repair;
+mod exitcode;
 mod gate;
 mod geom;
+mod pathguard;
 mod process_job;
 mod strict_json;
 mod worker;
@@ -16,7 +18,7 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(
     name = "dxf-gate",
-    version = "0.1.0",
+    version = "0.2.0",
     about = "YamRail / SIEVE Rust Edition single-binary 3-stage serial gate & SLM deterministic solvers"
 )]
 struct Cli {
@@ -29,7 +31,7 @@ enum Commands {
     /// Gate 1 (Ingress): Pre-LLM UTF-8/LF/NUL/JSON/STEP/DXF/STL/JWW quarantine & input_sha256
     GeomPrecheck {
         input_file: PathBuf,
-        #[arg(long, default_value = "auto")]
+        #[arg(long, default_value = "auto", value_parser = ["auto", "text", "json", "step", "dxf", "stl", "jww"])]
         kind: String,
         #[arg(long)]
         json_out: Option<PathBuf>,
@@ -42,9 +44,13 @@ enum Commands {
         source_skill: String,
         #[arg(long)]
         source_commit: String,
-        #[arg(long, default_value = "generic_json")]
+        #[arg(
+            long,
+            default_value = "generic_json",
+            value_parser = ["generic_json", "cfd-simulation-setup", "engineering-calc-report", "cadsmith-text-to-cad", "quick-fea"]
+        )]
         adapter: String,
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 30, allow_negative_numbers = true)]
         timeout: i64,
         #[arg(long = "evidence-artifact")]
         evidence_artifacts: Vec<PathBuf>,
@@ -62,7 +68,7 @@ enum Commands {
         parent_receipts: Vec<PathBuf>,
         #[arg(long)]
         json_out: Option<PathBuf>,
-        #[arg(last = true, required = true)]
+        #[arg(last = true)]
         child_cmd: Vec<String>,
     },
     /// Isolated file-IPC worker runner for GPL/LGPL solvers (TC-COMB-05 + JobObject)
@@ -79,7 +85,7 @@ enum Commands {
         min_mesh_size: f64,
         #[arg(long, default_value_t = 60)]
         timeout: u64,
-        #[arg(last = true, required = true)]
+        #[arg(last = true)]
         worker_cmd: Vec<String>,
     },
     /// Pure-Rust SLM lightweight deterministic solvers (zero external kernels)
@@ -115,8 +121,41 @@ enum CalcSolvers {
     MarginCheck { input_json: PathBuf },
 }
 
+/// A usage error never exits with clap's default `2` and never goes unrecorded: it is an
+/// `INCONCLUSIVE` (12) outcome with a machine-readable record on stdout.
+fn usage_error(e: clap::Error) -> ExitCode {
+    let full = e.to_string();
+    let first = full.lines().next().unwrap_or("usage error").to_string();
+    eprintln!("{}", full.trim_end());
+    let rec = serde_json::json!({
+        "schema": "yamrail.cli_usage_error.v1",
+        "gate_stage": "CLI_USAGE",
+        "verdict": "INCONCLUSIVE",
+        "exit_code": 12,
+        "violated_rule": "USAGE_ERROR",
+        "retryable": false,
+        "reasons": [first],
+        "authority_effect": "NONE",
+        "canonical_effect": "NONE",
+        "human_gate": "NOT_EXECUTED",
+        "external_effect_allowed": false
+    });
+    println!("{}", serde_json::to_string_pretty(&rec).unwrap_or_default());
+    ExitCode::from(12)
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                let _ = e.print();
+                return ExitCode::from(0);
+            }
+            return usage_error(e);
+        }
+    };
     let code = match cli.command {
         Commands::GeomPrecheck {
             input_file,

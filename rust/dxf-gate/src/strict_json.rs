@@ -82,7 +82,11 @@ pub fn decode_json_uescapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
-        if i + 6 <= bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'u' {
+        if i + 6 <= bytes.len()
+            && bytes[i] == b'\\'
+            && bytes[i + 1] == b'u'
+            && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit())
+        {
             if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 6]) {
                 if let Ok(code) = u32::from_str_radix(hex_str, 16) {
                     if let Some(ch) = char::from_u32(code) {

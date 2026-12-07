@@ -12,14 +12,14 @@ use crate::dxf_profile::{
     is_forbidden_symbol_char, is_r12_strict_symbol_rules, is_supported_symbol_codepage,
     resolve_symbol_codepage, validate_dxf_by_version_profile, SymbolCodepage,
 };
+use crate::pathguard::{read_capped, MAX_INPUT_BYTES};
 use crate::strict_json::sha256_hex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 const RECEIPT_SCHEMA_VERSION: &str = "yr.dxf_repair_receipt/1";
 const SYMBOL_TABLE_TYPES: [&str; 8] = [
@@ -357,154 +357,16 @@ fn truncate_to_encoded_bytes(s: &str, cp: SymbolCodepage, max_bytes: usize) -> S
     prefix
 }
 
-/// F-06: Detect hard links on Windows via volume serial + file index.
-#[cfg(windows)]
-fn same_file_identity(a: &Path, b: &Path) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
-
-    let (Ok(fa), Ok(fb)) = (fs::File::open(a), fs::File::open(b)) else {
-        return false;
-    };
-    let mut ia: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let mut ib: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok_a = unsafe { GetFileInformationByHandle(fa.as_raw_handle() as _, &mut ia) };
-    let ok_b = unsafe { GetFileInformationByHandle(fb.as_raw_handle() as _, &mut ib) };
-    ok_a != 0
-        && ok_b != 0
-        && ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber
-        && ia.nFileIndexHigh == ib.nFileIndexHigh
-        && ia.nFileIndexLow == ib.nFileIndexLow
-}
-
-#[cfg(unix)]
-fn same_file_identity(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::metadata(a), fs::metadata(b)) {
-        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
-        _ => false,
-    }
-}
-
-/// N-02: Normalize any path (even when it does not exist yet) by anchoring to cwd,
-/// canonicalizing the nearest existing ancestor, and resolving `.` / `..` segments.
-fn normalize_path_for_compare(p: &Path) -> PathBuf {
-    use std::path::Component;
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
-    };
-    let mut stack: Vec<std::ffi::OsString> = Vec::new();
-    let mut prefix_or_root = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::Prefix(pr) => prefix_or_root.push(pr.as_os_str()),
-            Component::RootDir => prefix_or_root.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                stack.pop();
-            }
-            Component::Normal(s) => stack.push(s.to_os_string()),
-        }
-    }
-    let mut resolved = prefix_or_root;
-    for s in &stack {
-        resolved.push(s);
-    }
-    // Canonicalize nearest existing ancestor
-    let mut cur = resolved.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if let Ok(canon) = fs::canonicalize(cur) {
-            let mut out = canon;
-            for seg in tail.into_iter().rev() {
-                out.push(seg);
-            }
-            return out;
-        }
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        match cur.parent() {
-            Some(parent) if parent != cur => cur = parent,
-            _ => return resolved,
-        }
-    }
+fn detect_hostile_path(p: &Path) -> Option<&'static str> {
+    crate::pathguard::hostile_reason(p)
 }
 
 fn paths_refer_to_same_location(a: &Path, b: &Path) -> bool {
-    if a == b || same_file_identity(a, b) {
-        return true;
-    }
-    let na = normalize_path_for_compare(a);
-    let nb = normalize_path_for_compare(b);
-    #[cfg(windows)]
-    {
-        na.to_string_lossy().eq_ignore_ascii_case(&nb.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        na == nb
-    }
+    crate::pathguard::paths_alias(a, b)
 }
 
-/// F-06: Atomic write via temp file in destination directory + atomic replace.
 fn write_bytes_atomically(dst: &Path, data: &[u8]) -> Result<(), String> {
-    let parent = dst
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {}", e))?;
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(
-        ".yr_dxf_tmp_{}_{}_{}",
-        std::process::id(),
-        nanos,
-        dst.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("out.dxf")
-    );
-    let tmp_path = parent.join(tmp_name);
-
-    let write_res = fs::File::create(&tmp_path).and_then(|mut f| {
-        f.write_all(data)?;
-        f.sync_all()
-    });
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("temp write failed: {}", e));
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
-        let src_w: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("atomic MoveFileExW failed: {}", err));
-        }
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Err(e) = fs::rename(&tmp_path, dst) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("atomic rename failed: {}", e));
-        }
-        Ok(())
-    }
+    crate::pathguard::write_atomic(dst, data)
 }
 
 fn validation_exit_code(res: &crate::dxf_profile::DxfValidationResult) -> i32 {
@@ -585,42 +447,6 @@ fn check_post_repair_integrity(
     Ok(())
 }
 
-/// WP-FINAL-03 (TC-SIEVE-NEW-01): Reject hostile output/receipt paths (traversal, UNC incl. mixed-separator prefixes,
-/// NT device namespace, Windows drive-relative) with Exit 13 SECURITY_VIOLATION.
-fn detect_hostile_path(p: &Path) -> Option<&'static str> {
-    use std::path::Component;
-    let s = p.to_string_lossy();
-    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") || s.starts_with(r"\??\") {
-        return Some("NT/device namespace path prohibited");
-    }
-    if s.starts_with(r"\\") || s.starts_with("//") || s.starts_with(r"\/") || s.starts_with(r"/\") {
-        return Some("UNC or mixed-separator network path prohibited");
-    }
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes.len() == 2 || (bytes[2] != b'\\' && bytes[2] != b'/'))
-    {
-        return Some("Windows drive-relative path prohibited");
-    }
-    for comp in p.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Some("Parent directory traversal ('..') prohibited");
-        }
-        // Win32 strips trailing dots/spaces and treats ':' as a stream separator, so such
-        // names can silently alias another output file.
-        #[cfg(windows)]
-        if let Component::Normal(name) = comp {
-            let n = name.to_string_lossy();
-            if n.ends_with('.') || n.ends_with(' ') || n.contains(':') {
-                return Some("Ambiguous Windows file name (trailing dot/space or ':') prohibited");
-            }
-        }
-    }
-    None
-}
-
 /// WP-FINAL-03 (TC-SIEVE-NEW-05): Enforce yr.binding/1 non-authority invariants on every JSON receipt.
 fn with_binding_invariants(mut v: Value) -> Value {
     if let Some(obj) = v.as_object_mut() {
@@ -640,6 +466,19 @@ fn write_receipt_checked(receipt_path: Option<&Path>, rec: &Value) -> Result<(),
         write_bytes_atomically(rp, format!("{}\n", text).as_bytes())?;
     }
     Ok(())
+}
+
+/// Write the receipt for a refusal / error outcome. A failed write is never silent: it is
+/// reported on stderr and in the record, and a success (0) is downgraded to 12.
+fn finish_receipt(receipt_path: Option<&Path>, mut rec: Value, rc: i32) -> (i32, Value) {
+    if let Err(e) = write_receipt_checked(receipt_path, &rec) {
+        eprintln!("[ERROR] receipt not written: {}", e);
+        if let Some(o) = rec.as_object_mut() {
+            o.insert("receipt_write_error".to_string(), json!(e));
+        }
+        return (crate::exitcode::worst(rc, 12), rec);
+    }
+    (rc, rec)
 }
 
 pub fn repair_single_file(
@@ -695,7 +534,7 @@ pub fn repair_single_file(
             if !paths_refer_to_same_location(input_path, rp)
                 && !paths_refer_to_same_location(out_path, rp)
             {
-                let _ = write_receipt_checked(Some(rp), &rec);
+                return finish_receipt(Some(rp), rec, 10);
             }
         }
         return (10, rec);
@@ -725,9 +564,10 @@ pub fn repair_single_file(
         }
     }
 
-    let raw = match fs::read(input_path) {
+    let raw = match read_capped(input_path, MAX_INPUT_BYTES) {
         Ok(b) => b,
         Err(e) => {
+            let e = e.describe();
             let rec = json!({
                 "schema_version": RECEIPT_SCHEMA_VERSION,
                 "authority_effect": "NONE",
@@ -744,8 +584,7 @@ pub fn repair_single_file(
                 "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
                 "rename_map": []
             });
-            let _ = write_receipt_checked(receipt_path, &rec);
-            return (12, rec);
+            return finish_receipt(receipt_path, rec, 12);
         }
     };
 
@@ -776,8 +615,7 @@ pub fn repair_single_file(
             "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
             "rename_map": []
         });
-        let _ = write_receipt_checked(receipt_path, &rec);
-        return (10, rec);
+        return finish_receipt(receipt_path, rec, if pre_rc == 11 { 11 } else { 10 });
     }
 
     // Strict non-repairable refusal boundary: ONLY symbol-name defects may be repaired.
@@ -823,8 +661,7 @@ pub fn repair_single_file(
             "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
             "rename_map": []
         });
-        let _ = write_receipt_checked(receipt_path, &rec);
-        return (10, rec);
+        return finish_receipt(receipt_path, rec, if pre_rc == 11 { 11 } else { 10 });
     }
 
     // Pass 1: Collect symbol spans and decode strictly in resolved codepage.
@@ -860,8 +697,7 @@ pub fn repair_single_file(
                     "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
                     "rename_map": []
                 });
-                let _ = write_receipt_checked(receipt_path, &rec);
-                return (10, rec);
+                return finish_receipt(receipt_path, rec, 10);
             }
         };
 
@@ -907,8 +743,7 @@ pub fn repair_single_file(
             "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
             "rename_map": []
         });
-        let _ = write_receipt_checked(receipt_path, &rec);
-        return (10, rec);
+        return finish_receipt(receipt_path, rec, 10);
     }
 
     // Build deterministic case-folded bijective rename map: (namespace, folded_name) -> target_bytes
@@ -941,8 +776,7 @@ pub fn repair_single_file(
                     "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
                     "rename_map": []
                 });
-                let _ = write_receipt_checked(receipt_path, &rec);
-                return (10, rec);
+                return finish_receipt(receipt_path, rec, 10);
             }
         };
         empty_ref_lookup.insert(ns.clone(), default_ref.as_bytes().to_vec());
@@ -977,8 +811,7 @@ pub fn repair_single_file(
                     "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
                     "rename_map": []
                 });
-                let _ = write_receipt_checked(receipt_path, &rec);
-                return (10, rec);
+                return finish_receipt(receipt_path, rec, 10);
             }
         };
 
@@ -1035,8 +868,7 @@ pub fn repair_single_file(
                     "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
                     "rename_map": []
                 });
-                let _ = write_receipt_checked(receipt_path, &rec);
-                return (10, rec);
+                return finish_receipt(receipt_path, rec, 10);
             }
         };
 
@@ -1110,8 +942,7 @@ pub fn repair_single_file(
             "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
             "rename_map": rename_map_json
         });
-        let _ = write_receipt_checked(receipt_path, &rec);
-        return (10, rec);
+        return finish_receipt(receipt_path, rec, 10);
     }
 
     if let Err(e) = write_bytes_atomically(out_path, &out_buf) {
@@ -1131,8 +962,7 @@ pub fn repair_single_file(
             "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
             "rename_map": rename_map_json
         });
-        let _ = write_receipt_checked(receipt_path, &rec);
-        return (12, rec);
+        return finish_receipt(receipt_path, rec, 12);
     }
 
     let output_sha = sha256_hex(&out_buf);
@@ -1170,10 +1000,12 @@ pub fn repair_single_file(
         }
     }
     if let Err(e) = write_receipt_checked(receipt_path, &rec) {
+        eprintln!("[ERROR] receipt not written: {}", e);
         let err_rec = json!({
             "schema_version": RECEIPT_SCHEMA_VERSION,
             "authority_effect": "NONE",
             "status": "ERROR",
+            "receipt_write_error": e.clone(),
             "reason": format!("Failed to write receipt: {}", e),
             "input_sha256": input_sha,
             "output_sha256": output_sha,
@@ -1276,34 +1108,27 @@ pub fn run_repair_batch_cli(
         }
     };
 
-    if let Err(e) = fs::create_dir_all(out_dir) {
-        let rec = json!({
-            "schema_version": RECEIPT_SCHEMA_VERSION,
-            "authority_effect": "NONE",
-            "mode": "repair_batch",
-            "status": "ERROR",
-            "reason": format!("Failed to create out_dir: {}", e),
-            "total_files": 0,
-            "repaired_files": 0,
-            "failed_files": 0,
-            "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
-            "files": []
-        });
-        return emit_batch(rec, 12);
-    }
-
     let mut dxf_files: Vec<PathBuf> = Vec::new();
+    // Entries that are symbolic links / junctions are never followed (read-escape guard).
+    let mut link_entries: Vec<String> = Vec::new();
     for entry_res in entries {
         match entry_res {
             Ok(e) => {
                 let p = e.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|ext| ext.to_str())
-                        .map(|s| s.eq_ignore_ascii_case("dxf"))
-                        .unwrap_or(false)
-                {
-                    dxf_files.push(p);
+                let is_dxf_name = p
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("dxf"))
+                    .unwrap_or(false);
+                if !is_dxf_name {
+                    continue;
+                }
+                match e.file_type() {
+                    Ok(ft) if ft.is_symlink() => {
+                        link_entries.push(e.file_name().to_string_lossy().into_owned());
+                    }
+                    Ok(ft) if ft.is_file() => dxf_files.push(p),
+                    _ => {}
                 }
             }
             Err(e) => {
@@ -1324,6 +1149,67 @@ pub fn run_repair_batch_cli(
         }
     }
     dxf_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    link_entries.sort();
+    if !link_entries.is_empty() {
+        let rec = with_binding_invariants(json!({
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "mode": "repair_batch",
+            "verdict": "SECURITY_VIOLATION",
+            "status": "SECURITY_VIOLATION",
+            "exit_code": 13,
+            "reason": "Security violation: symbolic link or junction entry in input_dir is never followed; nothing was written",
+            "link_entries": link_entries,
+            "total_files": dxf_files.len(),
+            "repaired_files": 0,
+            "failed_files": 0,
+            "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
+            "files": []
+        }));
+        return emit_batch(rec, 13);
+    }
+
+    // An empty batch verified nothing: never report it as a success, and write nothing.
+    if dxf_files.is_empty() {
+        let rec = with_binding_invariants(json!({
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "mode": "repair_batch",
+            "status": "ERROR",
+            "reason": "No .dxf files found in input_dir; nothing was checked or written",
+            "total_files": 0,
+            "repaired_files": 0,
+            "failed_files": 0,
+            "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
+            "files": []
+        }));
+        return emit_batch(rec, 12);
+    }
+
+    // Two inputs whose names differ only by case would overwrite each other's output on a
+    // case-insensitive file system: refuse before writing anything.
+    #[cfg(windows)]
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        for f in &dxf_files {
+            let key = f
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if !seen.insert(key) {
+                let rec = with_binding_invariants(json!({
+                    "schema_version": RECEIPT_SCHEMA_VERSION,
+                    "mode": "repair_batch",
+                    "status": "REFUSED",
+                    "reason": "Input file names differ only by case: outputs would overwrite each other",
+                    "total_files": dxf_files.len(),
+                    "repaired_files": 0,
+                    "failed_files": 0,
+                    "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
+                    "files": []
+                }));
+                return emit_batch(rec, 10);
+            }
+        }
+    }
 
     // F-05: Ensure batch receipt does not alias any input or output DXF file
     if let Some(rp) = receipt_path {
@@ -1349,10 +1235,27 @@ pub fn run_repair_batch_cli(
         }
     }
 
+    if let Err(e) = fs::create_dir_all(out_dir) {
+        let rec = json!({
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "authority_effect": "NONE",
+            "mode": "repair_batch",
+            "status": "ERROR",
+            "reason": format!("Failed to create out_dir: {}", e),
+            "total_files": 0,
+            "repaired_files": 0,
+            "failed_files": 0,
+            "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
+            "files": []
+        });
+        return emit_batch(rec, 12);
+    }
+
     let mut file_results: Vec<Value> = Vec::with_capacity(dxf_files.len());
     let mut repaired_files = 0usize;
     let mut unchanged_files = 0usize;
     let mut failed_files = 0usize;
+    let mut worst_rc = 0i32;
     let mut total_repaired_symbols = 0u64;
     let mut total_rewritten_occurrences = 0u64;
 
@@ -1385,12 +1288,12 @@ pub fn run_repair_batch_cli(
             }
         } else {
             failed_files += 1;
+            worst_rc = crate::exitcode::worst(worst_rc, rc);
         }
         file_results.push(with_binding_invariants(rec));
     }
-
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
-    let batch_rc = if failed_files == 0 { 0 } else { 10 };
+    let batch_rc = if failed_files == 0 { 0 } else { worst_rc };
     let batch_rec = json!({
         "schema_version": RECEIPT_SCHEMA_VERSION,
         "authority_effect": "NONE",
@@ -1433,7 +1336,7 @@ pub fn run_repair_batch_cli(
             obj.insert("status".to_string(), json!("ERROR"));
             obj.insert("reason".to_string(), json!(format!("Failed to write receipt: {}", e)));
         }
-        return emit_batch(final_rec, 12);
+        return emit_batch(final_rec, crate::exitcode::worst(batch_rc, 12));
     }
     emit_batch(final_rec, batch_rc)
 }
