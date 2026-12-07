@@ -18,7 +18,7 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(
     name = "dxf-gate",
-    version = "0.1.0",
+    version = "0.2.0",
     about = "YamRail / SIEVE Rust Edition single-binary 3-stage serial gate & SLM deterministic solvers"
 )]
 struct Cli {

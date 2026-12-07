@@ -12,12 +12,12 @@
 7. **`$DWGCODEPAGE` Absent:** An absent or empty `$DWGCODEPAGE` under `DXF-P1-CODEPAGE` is accepted as *undeclared*; the CP932 byte check is not run, symbol names are decoded as CP932, and an advisory is emitted. Unrecognized values (non-ASCII, or an inexact 932/SJIS/SHIFT/JIS name) and duplicate declarations are rejected. For receipt compatibility with v0.1.0 the `effective_encoding` field (and reason texts) report the nominal default `ansi_1252` when the variable is absent; it does not describe symbol-name decoding, which is CP932 as the advisory states.
 8. **Gate 2 Hold:** `gate` binds a Gate 2 (Pravda Screen) stage that is not promoted: a `--pre-gate-receipt` is always held at `Exit 12` (`PRAVDA_V05_NOT_PROMOTED_HOLD`), and without it any non-blank `--human-override-token` allows the run to continue to a child verdict, otherwise `Exit 12` (`PRAVDA_V04_UNPROMOTED_HOLD`). The token is an explicit human override, not an authentication mechanism, and `human_gate` stays `NOT_EXECUTED`.
 9. **Other Subcommands:** `calc` (`tolerance-stackup`, `machine-sizing`, `margin-check`) reads one JSON file (16 MiB cap) and returns `10`/`11`/`12`; `worker-run` checks `--input` / `--output-json` before running the worker (the output file is written by the worker, not by `dxf-gate`, and is then read and hashed). `--version` exits `0` for the top-level command only; the Python scripts and subcommand entry points treat it as a usage error (`12`).
-10. **Operational Identifiers:** Some historical rule names and comments (for example `TC_COMB_01_TOCTOU_HASH_MISMATCH`) are retained from v0.1.0 for receipt compatibility with Paper 07; the package version string still reads `0.1.0`.
+10. **Operational Identifiers:** Some historical rule names and comments (for example `TC_COMB_01_TOCTOU_HASH_MISMATCH`) are retained from v0.1.0 for receipt compatibility with Paper 07; the package version string reads `0.2.0`.
 
 ## Version Correspondence
 - Paper 07 (SXF → Jw_cad → DXF quarantine gate): Jxiv submission 7600, revision R003.
 - Public release described by the paper: v0.1.0, commit `41df84087409e99be08d9e2fed0ccecadc3d5cc0`.
-- This tree: staging revision after v0.1.0, not yet public. The behaviours listed below under "Hardening Changes" are not part of v0.1.0.
+- This release: v0.2.0. The paper describes v0.1.0 only; the v0.1.0 tag and history are unchanged. The behaviours listed below under "Hardening Changes" are not part of v0.1.0.
 
 ## Hardening Changes (relative to v0.1.0)
 | Area | Change |

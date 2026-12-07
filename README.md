@@ -26,7 +26,7 @@ Across 44 years of DXF releases, character encoding contracts split sharply at `
 - `repair` returns `11` when the only refusal is an out-of-scope version and `10` for other refused input, `13` for hostile paths and `12` for I/O errors. `repair-batch` returns the worst per-file code under the same precedence, returns `12` (nothing written) when the input directory contains no `.dxf` file, refuses (`13`, nothing written) any batch that contains a symlink or junction `.dxf` entry, and on Windows refuses (`10`) input names that differ only by case.
 - 3-stage serial SIEVE gate (`dxf-gate gate`) with monotonic exit precedence (`13 > 11 > 10 > 12 > 0`), TOCTOU SHA-256 re-verification, secret non-echo redaction, and Win32 JobObject orphan-grandchild reaping.
 
-## Hardening (staging revision after v0.1.0)
+## Hardening (v0.2.0, relative to v0.1.0)
 Exit precedence is `13 > 11 > 10 > 12 > 0` for every subcommand (`gate`, `geom-precheck`, `repair`, `repair-batch`, `worker-run`); the code is the worst of all conditions found.
 - **Usage errors are `Exit 12`, never `2`.** An unknown or missing argument, a value outside the allowed set (`--kind`, `--adapter`), an unparsable number, an unknown flag or subcommand, a flag-name abbreviation, or a single-value flag given twice prints a `yamrail.cli_usage_error.v1` record (`violated_rule = "USAGE_ERROR"`) on `stdout` and a message on `stderr`. A flag value that starts with `-` (other than a lone `-`, or a negative integer after `--timeout`) is a usage error, an empty path value is a usage error, and a lone surrogate in a text-valued flag is a usage error. Only `--evidence-artifact`, `--forbidden-key` and `--parent-receipt` may be repeated. `--help` exits `0`, and `--version` exits `0` for the top-level `dxf-gate` command only (on subcommands and in the Python scripts it is a usage error). `--timeout` accepts an optionally signed ASCII integer in the 64-bit range (a value outside `1..=300` is `INVALID_TIMEOUT`, anything else is a usage error), and the child command must follow a literal `--`. Rust and Python behave identically for `gate` and `geom-precheck`.
 - `gate` without a child command still scans declared evidence artifacts: a leak is `13` with a receipt; otherwise `12` (`MISSING_CHILD_CMD`). Resolved Known limitations 1–3 of the v0.1.0 notes: hard-link `--json-out` is detected (`JSON_OUT_COLLISION`, `12`), a hostile `--json-out` is `13` (`JSON_OUT_HOSTILE_PATH`) and writes nothing, and the missing-child case no longer exits `2`; Python receipts carry `gate_stage`, `verdict`, `violated_rule` and `retryable` like the Rust receipts.
@@ -49,9 +49,9 @@ Exit precedence is `13 > 11 > 10 > 12 > 0` for every subcommand (`gate`, `geom-p
 | :--- | :--- |
 | Paper 07 (SXF → Jw_cad → DXF quarantine gate), Jxiv | submission 7600, revision R003 |
 | Public release described by the paper | v0.1.0, commit `41df84087409e99be08d9e2fed0ccecadc3d5cc0` |
-| This tree | staging revision after v0.1.0 (not yet public); behaviour described under "Hardening" is not part of v0.1.0 |
+| This release | v0.2.0; behaviour described under "Hardening" is not part of v0.1.0 |
 
-The package and `--version` string still read `0.1.0`; identify this tree by the manifest recorded at release, not by that string.
+The package and `--version` string read `0.2.0`. The paper describes v0.1.0 only; the v0.1.0 tag and history are unchanged.
 
 The "3 of 4" and "4 of 4" observations in "Why This Exists" were made on municipal drawings that are not distributed with this repository and cannot be reproduced from it.
 
