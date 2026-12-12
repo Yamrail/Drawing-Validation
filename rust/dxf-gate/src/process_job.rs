@@ -69,6 +69,8 @@ mod win_job {
     pub struct JobGuard(HANDLE);
 
     impl JobGuard {
+        // SAFETY: plain Win32 calls; every pointer is null or points to a live local, and the job handle is closed on the failure path or owned by `JobGuard`.
+        #[allow(unsafe_code)]
         pub fn new() -> Result<Self, String> {
             unsafe {
                 let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -91,6 +93,8 @@ mod win_job {
             }
         }
 
+        // SAFETY: `self.0` is a valid job handle owned by this guard; the child handle is valid while `child` is borrowed.
+        #[allow(unsafe_code)]
         pub fn assign(&self, child: &Child) -> Result<(), String> {
             unsafe {
                 let h_proc = child.as_raw_handle() as HANDLE;
@@ -104,6 +108,8 @@ mod win_job {
     }
 
     impl Drop for JobGuard {
+        // SAFETY: closes the handle owned by this guard exactly once, and only if it is non-null.
+        #[allow(unsafe_code)]
         fn drop(&mut self) {
             unsafe {
                 if !self.0.is_null() {

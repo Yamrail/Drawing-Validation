@@ -144,9 +144,17 @@ pub fn same_file_identity(a: &Path, b: &Path) -> bool {
     let (Ok(fa), Ok(fb)) = (open(a), open(b)) else {
         return false;
     };
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is a plain C struct of integers, for which the all-zero bit pattern is valid.
+    #[allow(unsafe_code)]
     let mut ia: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: same as above.
+    #[allow(unsafe_code)]
     let mut ib: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `fa` is an open file whose handle stays valid for this call; `&mut ia` points to a live, writable struct.
+    #[allow(unsafe_code)]
     let ok_a = unsafe { GetFileInformationByHandle(fa.as_raw_handle() as _, &mut ia) };
+    // SAFETY: same as above, for `fb` and `ib`.
+    #[allow(unsafe_code)]
     let ok_b = unsafe { GetFileInformationByHandle(fb.as_raw_handle() as _, &mut ib) };
     ok_a != 0
         && ok_b != 0
@@ -276,6 +284,8 @@ pub fn write_atomic(dst: &Path, data: &[u8]) -> Result<(), String> {
         use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
         let src_w: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(Some(0)).collect();
         let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 buffers that live until the call returns.
+        #[allow(unsafe_code)]
         let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
         if ok == 0 {
             let err = std::io::Error::last_os_error();

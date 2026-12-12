@@ -1,5 +1,8 @@
 //! `dxf-gate` — YamRail / SIEVE Rust edition single-binary DXF quarantine gate.
 
+#![deny(unsafe_code)] // unsafe is confined to two Windows FFI sites (pathguard.rs, process_job.rs), each with #[allow] and a SAFETY note
+
+mod cad_quarantine;
 mod calc;
 mod dxf_profile;
 mod dxf_repair;
@@ -18,7 +21,7 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(
     name = "dxf-gate",
-    version = "0.2.0",
+    version = "0.3.0",
     about = "YamRail / SIEVE Rust Edition single-binary 3-stage serial gate & SLM deterministic solvers"
 )]
 struct Cli {
@@ -35,6 +38,16 @@ enum Commands {
         kind: String,
         #[arg(long)]
         json_out: Option<PathBuf>,
+    },
+    /// Gate 1 (Ingress): deterministic quarantine of hidden text in JWW (v700) and free comments in SFC/P21 (stage 1)
+    CadQuarantine {
+        input_file: PathBuf,
+        #[arg(long, default_value = "auto", value_parser = ["auto", "jww", "sfc", "p21"])]
+        format: String,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        #[arg(long)]
+        text_out: Option<PathBuf>,
     },
     /// Gate 2 + Gate 3: Pravda v0.5 HOLD hook + sieve.gate.v1 fail-closed wrapper
     Gate {
@@ -162,6 +175,12 @@ fn main() -> ExitCode {
             kind,
             json_out,
         } => geom::run_geom_precheck(&input_file, &kind, json_out.as_deref()),
+        Commands::CadQuarantine {
+            input_file,
+            format,
+            json_out,
+            text_out,
+        } => cad_quarantine::run_cad_quarantine(&input_file, &format, json_out.as_deref(), text_out.as_deref()),
         Commands::Gate {
             gate_id,
             source_skill,

@@ -17,7 +17,7 @@
 ## Version Correspondence
 - Paper 07 (SXF → Jw_cad → DXF quarantine gate): Jxiv submission 7600, revision R003.
 - Public release described by the paper: v0.1.0, commit `41df84087409e99be08d9e2fed0ccecadc3d5cc0`.
-- This release: v0.2.0. The paper describes v0.1.0 only; the v0.1.0 tag and history are unchanged. The behaviours listed below under "Hardening Changes" are not part of v0.1.0.
+- This release: v0.3.0 (v0.2.0 added the hardening below; v0.3.0 adds `cad-quarantine`). The paper describes v0.1.0 only; the v0.1.0 tag and history are unchanged. The behaviours listed below under "Hardening Changes" are not part of v0.1.0.
 
 ## Hardening Changes (relative to v0.1.0)
 | Area | Change |

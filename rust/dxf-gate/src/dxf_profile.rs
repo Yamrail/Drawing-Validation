@@ -343,7 +343,7 @@ fn split_lines_bytes(raw: &[u8]) -> Vec<&[u8]> {
 
 /// Structural CP932 (Shift-JIS) byte-sequence validator (zero external crates).
 /// Returns Ok(()) if every byte forms a structurally valid CP932 sequence.
-fn validate_cp932_bytes(data: &[u8]) -> Result<(), usize> {
+pub(crate) fn validate_cp932_bytes(data: &[u8]) -> Result<(), usize> {
     let mut i = 0;
     while i < data.len() {
         let b0 = data[i];

@@ -3,7 +3,9 @@
 > **言語:** [English (正本 / Authoritative)](README.md) | 日本語 (副本 / Companion)  
 > **ライセンス:** GNU AGPL-3.0-or-later（[LICENSE](LICENSE) | [NOTICE](NOTICE) | [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) — 法的文書は英文正本のみ）
 
-**YamRail/Drawing-Validation** は、1982年〜2026年の AutoCAD DXF 全世代（`MC0.0`〜`AC1032` および Binary DXF）を対象とした決定論的・フェイルクローズ事前検疫ゲートです。**Rust 単一バイナリ**（`rust/dxf-gate`）および **Python 標準ライブラリ参照版**（`python/`）の双方で実装され、25件の検証マトリクスにおいて 100% 同一の判定パリティを実証しています。
+**YamRail/Drawing-Validation** は、**DXF・JWW・SFC・P21 の CAD 図面を対象とする、入口検疫と形式・幾何検証のスイート**です。入口は 2 つあります。`cad-quarantine`（JWW・SFC・P21 について、読み手に見えるテキストと見えないテキストを決定論的に分離。DXF は後続段で対応）と、`geom-precheck`（形式・幾何の検証。DXF は `MC0.0`〜`AC1032`、1982〜2026 年と Binary DXF が対象）です。いずれもフェイルクローズで、**Rust 単一バイナリ**（`rust/dxf-gate`）と **Python 標準ライブラリ参照版**（`python/`）の両方で実装し、テストスイートで Rust/Python の整合を検証しています。
+
+**範囲。** 本リポジトリは意図的に CAD 図面に限定しています。汎用のテキスト・ログ検疫フレームワークではなく、その役割は BanDog / SIEVE（別プロジェクト）が担います。`gate`、`worker-run`、`calc` は、本スイートの受領書を受ける補助段と隔離ソルバーであり、汎用の検疫ではありません。
 
 ## 解決する課題
 44年分の DXF 仕様では `AC1021`（AutoCAD 2007）を境に文字コード契約が切り替わります：
@@ -12,6 +14,9 @@
 - **`MC0.0`〜`AC1006` (`DXF-P0-LEGACY-ASCII`)**: 厳格 7-bit ASCII（UTF-8 BOM・`0x80` 以上を拒否）。
 - **Binary DXF (`DXF-PBIN-BINARY`)**: 22バイトセンチネル（`AutoCAD Binary DXF\r\n\x1a\x00`）＋`SECTION` 開始・`EOF` 終端フレーミング検証。
 - **未知・破損 (`DXF-PUNK-FAIL-CLOSED`)**: 未知の `$ACADVER`（`AC009`, `AC9999` 等）が単独失敗なら `Exit 11 (OUT_OF_SCOPE)`、欠落・破損や複合違反は `Exit 10 (REJECT)`。
+
+## CAD 検疫（`cad-quarantine`、第 1 段: JWW・SFC・P21）
+`dxf-gate cad-quarantine <file> [--format auto|jww|sfc|p21] [--json-out PATH] [--text-out PATH]`（Python 版は `python/cad_quarantine.py`）は Gate 1 のコマンドです。終了コードは `0`（構造は妥当。隠れた項目は助言として報告し、拒否はしない）、`10`（不正）、`11`（JWW の版が 700 以外）、`12`（入出力・使用法）、`13`（敵対的な出力パス）。**JWW（版 700）** は全体を解析し、非表示のレイヤグループ・レイヤにある文字を*保留*とします（オフセット・長さ・SHA-256 のみ報告し、本文は出力しない）。それ以外は可視テキストです。**SFC/P21** はコメント層のみ検査します（自由コメントを保留。エンティティ内の注記文字列は抽出しない）。受領書のスキーマは `yamrail.geom_precheck.v1` のままで、任意キー `cad_quarantine` を 1 つ足すだけなので、`dxf-gate gate --geom-receipt` がそのまま受理します。`geom-precheck --kind jww`（署名検査のみ）は変更していません。詳細・限界・CP932 復号の境界は [docs/CAD_QUARANTINE.ja.md](docs/CAD_QUARANTINE.ja.md) を参照してください（英文が正本: [docs/CAD_QUARANTINE.md](docs/CAD_QUARANTINE.md)）。テストは合成ファイルのみを使い、実図面は同梱しません。
 
 ## 構造・安全性ガード
 - 構造的 CP932 バイト状態機械＋行単位 UTF-8 日本語誤混入ガード（`DXF-P1-CODEPAGE`）。CP932 バイト検査は `$DWGCODEPAGE` が 932/Shift-JIS を宣言した場合のみ実行し、UTF-8 誤混入ガードは `$DWGCODEPAGE` を省略した R12 出力を含む全 `DXF-P1-CODEPAGE` に適用。`$DWGCODEPAGE` の分岐は固定です（「ハードニング」節の表を参照）。省略または空は*未宣言*（受理。CP932 バイト検査は実行せず、シンボル名は CP932 としてデコードし、助言メッセージを出力）。CP932 系の完全一致名（`ANSI_932`・`DOS932`・`CP932`・`MS932`・`WINDOWS-31J`・`SJIS`・`SHIFT_JIS`・`SHIFT-JIS`・`SHIFTJIS`・`X-SJIS`。ASCII の大文字小文字を区別せず、前後の ASCII 空白は無視）は CP932 検査を選択。非 ASCII、または `932`/`SJIS`/`SHIFT`/`JIS` を含むが完全一致しない値は*認識不能*として `DXF-P1-CODEPAGE` で拒否。空でない `$DWGCODEPAGE` の重複も拒否。単独バイト `0xA0` および `0xFD`〜`0xFF` は、Rust・Python の双方で CP932 として拒否します。
@@ -49,9 +54,9 @@
 | :--- | :--- |
 | 論文 07（SXF → Jw_cad → DXF 検疫ゲート）、Jxiv | 投稿番号 7600、改訂 R003 |
 | 論文が記述する公開版 | v0.1.0、コミット `41df84087409e99be08d9e2fed0ccecadc3d5cc0` |
-| 本リリース | v0.2.0。「ハードニング」の挙動は v0.1.0 には含まれません |
+| 本リリース | v0.3.0。「ハードニング」の挙動（v0.2.0）と `cad-quarantine`（v0.3.0）は v0.1.0 には含まれません |
 
-パッケージと `--version` の文字列は `0.2.0` です。論文が記述するのは v0.1.0 のみで、v0.1.0 のタグと履歴は変更していません。
+パッケージと `--version` の文字列は `0.3.0` です。論文が記述するのは v0.1.0 のみで、v0.1.0 のタグと履歴は変更していません。
 
 「解決する課題」の「4図面中 3図面」「全 4図面」という観測は、本リポジトリに同梱しない自治体図面で行ったものであり、本リポジトリからは再現できません。
 
@@ -72,6 +77,10 @@ cargo test --locked
 ./target/release/dxf-gate geom-precheck path/to/drawing.dxf
 python3 ../../python/geom_precheck.py path/to/drawing.dxf
 
+# JWW / SFC / P21 の CAD 検疫（Rust / Python 参照版）
+./target/release/dxf-gate cad-quarantine path/to/drawing.jww --json-out receipt.json --text-out visible.txt
+python3 ../../python/cad_quarantine.py path/to/drawing.sfc
+
 # 決定論的シンボル名修復（単一ファイル / バッチ、フェイルクローズ）
 ./target/release/dxf-gate repair path/to/input.dxf --out path/to/repaired.dxf --receipt path/to/receipt.json
 ./target/release/dxf-gate repair-batch path/to/in_dir --out-dir path/to/out_dir --receipt path/to/batch_receipt.json
@@ -80,9 +89,12 @@ python3 ../../python/geom_precheck.py path/to/drawing.dxf
 python3 ../../tests/test_dxf_profile_matrix.py
 python3 ../../tests/test_dxf_symbol_guard_and_repair.py
 python3 ../../tests/test_dxf_sieve_paths.py
+python3 ../../tests/test_cad_quarantine.py            # cad-quarantine: 合成ファイル、Rust/Python パリティ、CP932 境界（リリースバイナリが必要）
 python3 ../../tests/test_hostile_paths_and_parity.py   # 敵対的パス・終了コード優先順位・Rust/Python パリティ（リリースバイナリが必要）
 ```
 
 ## ドキュメント
+- [CAD 検疫の仕様（英文正本）](docs/CAD_QUARANTINE.md) | [日本語副本](docs/CAD_QUARANTINE.ja.md)
+- [主張と証拠の対応表](docs/CLAIMS_EVIDENCE_MAP.md) | [SHA-256 台帳](docs/SHA256SUMS.txt)
 - [英日規範用語集 (Bilingual Normative Glossary)](docs/BILINGUAL_NORMATIVE_GLOSSARY.md)
 - [来歴と監査証跡 (JA)](docs/PROVENANCE_AND_AUDIT_TRAIL.ja.md) | [Provenance & Audit Trail (EN)](docs/PROVENANCE_AND_AUDIT_TRAIL.md)

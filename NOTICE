@@ -6,7 +6,8 @@ This project is licensed under the GNU Affero General Public License v3.0 or lat
 
 Non-Authority Notice (yr.binding/1):
 - This software is a deterministic pre-parser ingestion validator and fail-closed
-  quarantine gate for CAD DXF files (MC0.0 through AC1032 and Binary DXF).
+  quarantine gate and format/geometry validation suite for CAD drawings (DXF: MC0.0
+  through AC1032 and Binary DXF; JWW version 700, SFC and P21: stage-1 quarantine).
 - It is NOT a CAD authoring tool, NOT a substitute for a licensed Professional
   Engineer (PE), and NOT a substitute for vendor security patches (e.g., Autodesk
   AutoCAD security advisories).

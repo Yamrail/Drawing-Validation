@@ -3,7 +3,9 @@
 > **Language:** English (Authoritative) | [日本語 (Companion)](README.ja.md)  
 > **License:** GNU AGPL-3.0-or-later ([LICENSE](LICENSE) | [NOTICE](NOTICE) | [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md))
 
-**YamRail/Drawing-Validation** is a deterministic, fail-closed pre-parser ingestion gate for legacy and modern AutoCAD DXF files (`MC0.0` through `AC1032`, 1982–2026, plus Binary DXF), implemented in both **Rust** (`rust/dxf-gate`, standalone single binary) and **Python** (`python/`, standard library only) with 100% parity verified across the 25-case verification matrix.
+**YamRail/Drawing-Validation** is a **CAD drawing ingress quarantine and format/geometry validation suite** for **DXF, JWW, SFC and P21** drawings. It has two entry points: `cad-quarantine` (deterministic separation of text a reader can see from text a reader cannot see in JWW, SFC and P21; DXF follows in a later stage) and `geom-precheck` (format and geometry validation, for DXF from `MC0.0` through `AC1032`, 1982–2026, plus Binary DXF). Both are fail-closed, implemented in **Rust** (`rust/dxf-gate`, standalone single binary) and **Python** (`python/`, standard library only), with Rust/Python parity verified by the test suites.
+
+**Scope.** This repository is deliberately about CAD drawings. It is not a general text or log quarantine framework: that role belongs to BanDog / SIEVE, which are separate. The `gate`, `worker-run` and `calc` subcommands are supporting stages that consume this suite's receipts and run isolated solvers; they are not a general-purpose quarantine either.
 
 ## Why This Exists
 Across 44 years of DXF releases, character encoding contracts split sharply at `AC1021` (AutoCAD 2007):
@@ -12,6 +14,9 @@ Across 44 years of DXF releases, character encoding contracts split sharply at `
 - **`MC0.0`–`AC1006` (`DXF-P0-LEGACY-ASCII`):** Strict 7-bit ASCII (no UTF-8 BOM, no `>= 0x80` bytes).
 - **Binary DXF (`DXF-PBIN-BINARY`):** 22-byte sentinel (`AutoCAD Binary DXF\r\n\x1a\x00`) plus `SECTION` start and `EOF` terminator framing check.
 - **Unknown / Corrupt (`DXF-PUNK-FAIL-CLOSED`):** Unknown `$ACADVER` (e.g., `AC009`, `AC9999`) returns `Exit 11 (OUT_OF_SCOPE)` when sole failure; missing/corrupt or combined violations return `Exit 10 (REJECT)`.
+
+## CAD Quarantine (`cad-quarantine`, stage 1: JWW, SFC, P21)
+`dxf-gate cad-quarantine <file> [--format auto|jww|sfc|p21] [--json-out PATH] [--text-out PATH]` (Python twin: `python/cad_quarantine.py`) is a Gate 1 command with its own exit rules: `0` structurally valid (hidden items are reported as advisories, not rejected), `10` malformed, `11` JWW version other than 700, `12` I/O or usage, `13` hostile output path. For **JWW (version 700)** the file is parsed completely and text on hidden layer groups or hidden layers is *withheld*: reported by offset, size and SHA-256 only, never echoed; the rest is visible text. For **SFC/P21** only the comment layer is checked (free comments are withheld; annotation strings inside the entities are not extracted). The receipt keeps the schema `yamrail.geom_precheck.v1` and adds one optional key, `cad_quarantine`, so `dxf-gate gate --geom-receipt` accepts it. `geom-precheck --kind jww` (signature check only) is unchanged. Details, limits and the CP932 decoding boundary: [docs/CAD_QUARANTINE.md](docs/CAD_QUARANTINE.md). Tests use synthetic files only; no real drawing is distributed.
 
 ## Structural & Safety Guards
 - Structural CP932 byte state machine + per-line UTF-8 Japanese mis-encoding guard in `DXF-P1-CODEPAGE`. The CP932 byte check runs only when `$DWGCODEPAGE` declares a 932/Shift-JIS code page; the UTF-8 guard runs on all `DXF-P1-CODEPAGE` files, including R12 exports without `$DWGCODEPAGE`. The `$DWGCODEPAGE` branches are fixed (see the table under "Hardening"): absent or empty means *undeclared* (accepted, CP932 byte check not run, symbol names decoded as CP932, advisory emitted); an exact CP932-family name (`ANSI_932`, `DOS932`, `CP932`, `MS932`, `WINDOWS-31J`, `SJIS`, `SHIFT_JIS`, `SHIFT-JIS`, `SHIFTJIS`, `X-SJIS`, ASCII case-insensitive, surrounding ASCII blanks ignored) selects the CP932 check; a value that is non-ASCII or contains `932`/`SJIS`/`SHIFT`/`JIS` without being an exact member is *unrecognized* and rejected under `DXF-P1-CODEPAGE`; a duplicate non-empty `$DWGCODEPAGE` is rejected. Single bytes `0xA0` and `0xFD`–`0xFF` are rejected as CP932 in both implementations.
@@ -49,9 +54,9 @@ Exit precedence is `13 > 11 > 10 > 12 > 0` for every subcommand (`gate`, `geom-p
 | :--- | :--- |
 | Paper 07 (SXF → Jw_cad → DXF quarantine gate), Jxiv | submission 7600, revision R003 |
 | Public release described by the paper | v0.1.0, commit `41df84087409e99be08d9e2fed0ccecadc3d5cc0` |
-| This release | v0.2.0; behaviour described under "Hardening" is not part of v0.1.0 |
+| This release | v0.3.0; the "Hardening" behaviour (v0.2.0) and the `cad-quarantine` command (v0.3.0) are not part of v0.1.0 |
 
-The package and `--version` string read `0.2.0`. The paper describes v0.1.0 only; the v0.1.0 tag and history are unchanged.
+The package and `--version` string read `0.3.0`. The paper describes v0.1.0 only; the v0.1.0 tag and history are unchanged.
 
 The "3 of 4" and "4 of 4" observations in "Why This Exists" were made on municipal drawings that are not distributed with this repository and cannot be reproduced from it.
 
@@ -73,6 +78,10 @@ cargo test --locked
 ./target/release/dxf-gate geom-precheck path/to/drawing.dxf
 python3 ../../python/geom_precheck.py path/to/drawing.dxf
 
+# CAD quarantine for JWW / SFC / P21 (Rust & Python reference)
+./target/release/dxf-gate cad-quarantine path/to/drawing.jww --json-out receipt.json --text-out visible.txt
+python3 ../../python/cad_quarantine.py path/to/drawing.sfc
+
 # Deterministic symbol-name repair (single file & batch, fail-closed)
 ./target/release/dxf-gate repair path/to/input.dxf --out path/to/repaired.dxf --receipt path/to/receipt.json
 ./target/release/dxf-gate repair-batch path/to/in_dir --out-dir path/to/out_dir --receipt path/to/batch_receipt.json
@@ -81,9 +90,12 @@ python3 ../../python/geom_precheck.py path/to/drawing.dxf
 python3 ../../tests/test_dxf_profile_matrix.py
 python3 ../../tests/test_dxf_symbol_guard_and_repair.py
 python3 ../../tests/test_dxf_sieve_paths.py
+python3 ../../tests/test_cad_quarantine.py            # cad-quarantine: synthetic fixtures, Rust/Python parity, CP932 boundary (needs the release binary)
 python3 ../../tests/test_hostile_paths_and_parity.py   # hostile paths, exit precedence, Rust/Python parity (needs the release binary)
 ```
 
 ## Documentation
+- [CAD Quarantine specification](docs/CAD_QUARANTINE.md) | [日本語](docs/CAD_QUARANTINE.ja.md)
+- [Claims-to-Evidence Map](docs/CLAIMS_EVIDENCE_MAP.md) | [SHA-256 manifest](docs/SHA256SUMS.txt)
 - [Bilingual Normative Glossary](docs/BILINGUAL_NORMATIVE_GLOSSARY.md)
 - [Provenance & Audit Trail (EN)](docs/PROVENANCE_AND_AUDIT_TRAIL.md) | [来歴と監査証跡 (JA)](docs/PROVENANCE_AND_AUDIT_TRAIL.ja.md)

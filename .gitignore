@@ -5,6 +5,10 @@ __pycache__/
 *.dxf
 *.dwg
 *.jww
+*.sfc
+*.p21
+*.saf
+*.sfz
 *.zip
 *.pdf
 *.png
