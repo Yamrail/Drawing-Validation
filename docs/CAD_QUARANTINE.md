@@ -52,7 +52,7 @@ The file must start with `ISO-10303-21;`, be valid CP932 (DV's structural valida
 ## CP932 decoding and the Python / `encoding_rs` boundary
 Rust decodes with `encoding_rs` (WHATWG Shift_JIS), Python with the `cp932` codec. They differ on a few bytes, so DV uses one acceptance rule in both: the single bytes `0xA0` and `0xFD`–`0xFF` are rejected (Python's `cp932` codec maps them to the private-use code points U+F8F0–U+F8F3), and every other single byte and every lead/trail pair is decoded by the respective codec. `tests/vectors/cp932_decode_vectors.txt` lists, for every single byte and every lead/trail pair, the code point or `REJECT`; `tests/test_cad_quarantine.py` checks the Python side against the file and `cargo test cp932_boundary` checks the Rust side against the same file.
 
-## Limits and honest boundaries
+## Limits and out-of-scope items
 1. JWW version 700 only. Other versions are `Exit 11`, not parsed.
 2. Stage 1 does not extract SFC/P21 annotation text or DXF hidden text (DXF quarantine is a later stage).
 3. A withheld item is not an attack finding. Real drawings legitimately carry off-extent or hidden text; the policy is to report, not to reject. The false-isolation rate has not been measured.

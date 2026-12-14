@@ -38,7 +38,7 @@
 - 入口ガード（両実装で順序・規則名が同一）: `--gate-id` / `--source-skill` / `--source-commit` の空白 → `INVALID_ARGUMENT`、`--timeout` が `1..=300` 外 → `INVALID_TIMEOUT`、子コマンド欠落 → `MISSING_CHILD_CMD`、空の子引数または Windows の `.bat`/`.cmd` 子コマンド → `INVALID_CHILD_CMD`（いずれも `12`）。
 - 厳格化: Gate 1 レシートは妥当な UTF-8 かつ JSON であること。親レシートの `verdict` が文字列でない、または `exit_code` が整数 `0` でない場合は汚染として扱う。JSON の入れ子は、値を囲むコンテナ 64 個までとし（空配列 65 重の文書は受理、配列 66 重、またはスカラーを 65 重で囲む場合は拒否。両実装で同一）、孤立サロゲートは拒否。漏洩走査の `\u` エスケープは ASCII 16 進数ちょうど 4 桁を要求。64 ビットを超える整数は浮動小数点として読み、重複キーと `NaN`/`Infinity` は拒否。判定語や STEP/STL キーワードの比較は ASCII のみの大文字化・トリムで行い（Unicode 折り畳みなし。`ſ` は `s` と一致しない）ます。
 - 資源上限: 入力ファイル 1 GiB、証跡 256 MiB、`gate` / `worker-run` が読むレシートと JSON 文書（`geom-precheck` の JSON 入力、`calc` の入力）は各 16 MiB（メモリ上に展開するため）、子プロセスの標準出力・標準エラーは各 16 MiB（超過時は子を強制終了し `CHILD_OUTPUT_TOO_LARGE`、`12`）。`calc` サブコマンド（`tolerance-stackup`・`machine-sizing`・`margin-check`）は JSON ファイル 1 つを読み、`10`/`11`/`12` を返します。通常ファイルでない入力（ディレクトリ・デバイス・予約名）は即座に `12`（`INPUT_UNREADABLE`）で拒否します。
-- 対象外（正直な制限）: パス検査から書き込みまでの間はロックしません（出力先ディレクトリへの書き込み権限を持つ同時実行のローカル攻撃者は想定外）。同一出力への同時実行は安全です（各書き込みはアトミックで、破損ファイルも一時ファイルの残存もありませんが、最後の書き込みが勝ちます）。予約名と `:` の規則は Windows 以外には適用しません。
+- 既知の制限: パス検査から書き込みまでの間はロックしません（出力先ディレクトリへの書き込み権限を持つ同時実行のローカル攻撃者は想定外）。同一出力への同時実行は安全です（各書き込みはアトミックで、破損ファイルも一時ファイルの残存もありませんが、最後の書き込みが勝ちます）。予約名と `:` の規則は Windows 以外には適用しません。
 
 | `$DWGCODEPAGE` | プロファイル P1（`AC1009`〜`AC1018`） | シンボル名のデコード |
 | :--- | :--- | :--- |
@@ -58,11 +58,41 @@
 
 パッケージと `--version` の文字列は `0.3.0` です。論文が記述するのは v0.1.0 のみで、v0.1.0 のタグと履歴は変更していません。
 
-「解決する課題」の「4図面中 3図面」「全 4図面」という観測は、本リポジトリに同梱しない自治体図面で行ったものであり、本リポジトリからは再現できません。
+「解決する課題」の「4図面中 3図面」「全 4図面」という観測は、本リポジトリに同梱しない自治体図面で行ったものであり、本リポジトリからは再現できません。これらは 2026-12-05 の対測定「Stage 3-R2」（Windows 11 x86_64、AutoCAD 2026 の `accoreconsole.exe` W.74.0.0、`dxf-gate.exe` の SHA-256 `724d9c6ef401a3af34c515e00a4ce5dd8520dee4d36777e77174c1f25c22b2e2`、ある自治体の公式 R12 DXF 4 図面を基礎集合とし、`SET_B1` と `SET_B2` はそこから派生）に由来します。この実行ファイルは本リリースより前のもので、v0.3.0 のビルドではありません。
 
 著者: 大津 岳広（Takehiro Otsu）。
 
-## 非権限境界（`yr.binding/1`）
+## 前提条件
+- **Rust のビルド（`rust/dxf-gate`）。** `cargo` を含む Rust ツールチェーン。`cargo build --release --locked` でビルドします。コミット済みの `rust/dxf-gate/Cargo.lock` を使います。直接依存は `chrono`、`clap`、`encoding_rs`、`serde_json`、`sha2`、および `windows-sys`（Windows のみ）です。
+- **Python（`python/`、`tests/`）。** Python 3、標準ライブラリのみ。
+- **テストスイート。** Python の 5 スイートはすべて、Rust のリリースバイナリ `rust/dxf-gate/target/release/dxf-gate`（Windows では `dxf-gate.exe`）を呼び出します。先にビルドしてください。
+- **入力ファイル。** 図面は同梱していません。DXF、JWW、SFC、P21 は各自で用意してください。`.gitignore` は一般的な CAD の拡張子とビルド出力を除外します。
+- **ビルド済みバイナリなし。** 本リポジトリはコンパイル済みの実行ファイルを配布せず、v0.3.0 の実行ファイルの SHA-256 も公表しません。リリースはソースのみです。他の `dxf-gate` ビルドについて記録された SHA-256 は `docs/PROVENANCE_AND_AUDIT_TRAIL.ja.md`（「記録されている dxf-gate 実行ファイル」節）に列挙しています。これらは別個の記録であり、互いに、または v0.3.0 のビルドと同一であるとは述べていません。
+- **プラットフォーム。** Windows で試験しています。POSIX は実行していません。
+
+## 制限事項
+- **対象形式の範囲。** `cad-quarantine` は JWW の版 700（他の版は `Exit 11`）と、SFC・P21 のコメント層を対象とします（注記文字列は抽出しません）。DXF の隠し文字の検疫は後続段です。`geom-precheck --kind jww` は署名検査のみです。
+- **結果の意味。** 保留項目は可視性に関する事実であり、攻撃の判定ではありません。誤隔離率は測っていません。
+- **整合。** Rust と Python の整合は、同梱のテスト入力で示したものであり、一般に証明したものではありません。
+- **実図面。** JWW 31 件、SFC 5 件、P21 5 件の検体での確認（対応表の主張 C9）はローカルで実行したものです。検体は配布しておらず、本リポジトリから再現することはできません。
+- **論文。** 論文 07（Jxiv 7600、R003）が記述するのは v0.1.0 のみです。論文の結果、および別のビルドで測定した数値は、本リリースに関する主張ではありません。
+- **SXF 直接読込みの記録。** SXF直接読込みの検証記録は一般公開セットに含めず、問い合わせ・要請があった場合に再配布許諾および使用バイナリ来歴（`f253af7c`）の確認のうえ個別開示します。
+- **今回の文書改版で再確認していないもの。** 主張 C9 の件数、論文の PDF、上記で引用した Jxiv 識別子（7600）は、2026-12-14 の改版では再確認していません。
+- **対象外。** CAD 形状の作成・修復、技術士等の有資格者判断の代替、ベンダー製セキュリティパッチの代替、汎用のテキスト・ログ検疫（その役割は BanDog / SIEVE が担います）。
+
+## 検証記録（v0.3.0）
+| 検査 | 結果 | コミットと環境 |
+| :--- | :--- | :--- |
+| `cargo test --locked` | 11 件合格（既存 10 件と v0.3.0 で追加した 1 件） | コミット `30897bc` より前の v0.3.0 作業ツリー（2026-12-12 実行）。環境未記録 |
+| `test_dxf_profile_matrix.py` / `test_dxf_sieve_paths.py` / `test_dxf_symbol_guard_and_repair.py` / `test_hostile_paths_and_parity.py` | 25 / 35 / PASS 行 42 / 233、全件合格、`PANIC=0` | 上記と同じ実行 |
+| `test_cad_quarantine.py` | 44 件合格、`PANIC=0` | 上記と同じ実行 |
+| `cad-quarantine` 追加前の基準 | `cargo test` 10 件合格、既存の Python 4 スイートは 25 / 35 / 42 / 233 | 未変更の `main` `8c2594a`、2026-12-12 測定。Windows 11、rustc 1.100.1、Python 3.12.10 |
+
+この文書改版のための再実行（2026-12-14）：タグ `v0.3.0`（`30897bc`）のソースをリポジトリ外の作業領域へ書き出して実行。Windows 11 Pro 10.0.26300、rustc 1.100.1、cargo 1.100.1、Python 3.12.10。`cargo build --release --locked`、`cargo clippy --all-targets --locked -- -D warnings`（警告 0 件）、`cargo test --locked`（11 件合格）が成功し、Python の 5 スイートが合格（25 / 35 / PASS 行 42 / 233 / 44、`PANIC=0`）。
+
+これらの実行のビルド・テスト・静的検査のログは、本リポジトリには含めていません。再現手順は「クイックスタート」のコマンドを、タグ `v0.3.0` のチェックアウトから実行することです。
+
+## 非認可属性の明示（`yr.binding/1`）
 本ツールは CAD オーサリングツールではなく、技術士・建築士等の有資格者判断の代替でもなく、ベンダー製 CAD のセキュリティパッチの代替でもありません（既知 CVE は事前衛生の動機付けとして言及するのみであり、特定のネイティブ C++ パーサ脆弱性の遮断は主張しません）。すべての JSON レシートは `authority_effect="NONE"`・`canonical_effect="NONE"`・`human_gate="NOT_EXECUTED"`・`external_effect_allowed=false` を強制します。
 
 ## クイックスタート
@@ -97,4 +127,4 @@ python3 ../../tests/test_hostile_paths_and_parity.py   # 敵対的パス・終�
 - [CAD 検疫の仕様（英文正本）](docs/CAD_QUARANTINE.md) | [日本語副本](docs/CAD_QUARANTINE.ja.md)
 - [主張と証拠の対応表](docs/CLAIMS_EVIDENCE_MAP.md) | [SHA-256 台帳](docs/SHA256SUMS.txt)
 - [英日規範用語集 (Bilingual Normative Glossary)](docs/BILINGUAL_NORMATIVE_GLOSSARY.md)
-- [来歴と監査証跡 (JA)](docs/PROVENANCE_AND_AUDIT_TRAIL.ja.md) | [Provenance & Audit Trail (EN)](docs/PROVENANCE_AND_AUDIT_TRAIL.md)
+- [来歴・検証記録 (JA)](docs/PROVENANCE_AND_AUDIT_TRAIL.ja.md) | [Provenance and Verification Trail (EN)](docs/PROVENANCE_AND_AUDIT_TRAIL.md)

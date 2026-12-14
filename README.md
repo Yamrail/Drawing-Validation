@@ -38,7 +38,7 @@ Exit precedence is `13 > 11 > 10 > 12 > 0` for every subcommand (`gate`, `geom-p
 - Entry guards (same order and rule names in both implementations): blank `--gate-id` / `--source-skill` / `--source-commit` → `INVALID_ARGUMENT`; `--timeout` outside `1..=300` → `INVALID_TIMEOUT`; missing child → `MISSING_CHILD_CMD`; empty child argument, or a Windows `.bat`/`.cmd` child → `INVALID_CHILD_CMD` (all `12`).
 - Strictness: the Gate 1 receipt must be valid UTF-8 and valid JSON; a parent receipt whose `verdict` is not a string or whose `exit_code` is not the integer `0` counts as taint; JSON nesting is limited to 64 containers around a value (a document of 65 nested empty arrays is accepted, 66 nested arrays or 65 around a scalar are rejected, identically in both implementations), lone surrogates are rejected, `\u` escapes in the leak scan need exactly four ASCII hex digits, integers beyond 64 bits are read as floats, duplicate keys and `NaN`/`Infinity` are rejected; status and STEP/STL keyword comparisons use ASCII-only case folding and trimming (no Unicode folding, so `ſ` is not `s`).
 - Resource caps: input files 1 GiB, evidence artifacts 256 MiB, receipts read by `gate` / `worker-run` and JSON documents (`geom-precheck` JSON input, `calc` input) 16 MiB each (they are parsed into memory), child standard output and standard error 16 MiB each (exceeding it kills the child: `CHILD_OUTPUT_TOO_LARGE`, `12`). The `calc` subcommands (`tolerance-stackup`, `machine-sizing`, `margin-check`) read one JSON file and return `10`/`11`/`12`. Non-regular inputs (directories, devices, reserved names) are refused immediately with `12` (`INPUT_UNREADABLE`).
-- Not covered (honest limits): the time between a path check and the write is not locked (a concurrent local attacker with write access to the destination directory is out of scope); concurrent runs writing the same output are safe (each write is atomic, no torn files, no leftover temporary files) but the last writer wins; reserved-name and `:` rules are not applied on non-Windows platforms.
+- Known limitations: the time between a path check and the write is not locked (a concurrent local attacker with write access to the destination directory is out of scope); concurrent runs writing the same output are safe (each write is atomic, no torn files, no leftover temporary files) but the last writer wins; reserved-name and `:` rules are not applied on non-Windows platforms.
 
 | `$DWGCODEPAGE` | Profile P1 (`AC1009`–`AC1018`) | Symbol-name decoding |
 | :--- | :--- | :--- |
@@ -58,9 +58,39 @@ Exit precedence is `13 > 11 > 10 > 12 > 0` for every subcommand (`gate`, `geom-p
 
 The package and `--version` string read `0.3.0`. The paper describes v0.1.0 only; the v0.1.0 tag and history are unchanged.
 
-The "3 of 4" and "4 of 4" observations in "Why This Exists" were made on municipal drawings that are not distributed with this repository and cannot be reproduced from it.
+The "3 of 4" and "4 of 4" observations in "Why This Exists" were made on municipal drawings that are not distributed with this repository and cannot be reproduced from it. They come from the paired measurement "Stage 3-R2" of 2026-12-05 (Windows 11 x86_64; AutoCAD 2026, `accoreconsole.exe` W.74.0.0; `dxf-gate.exe` identified by SHA-256 `724d9c6ef401a3af34c515e00a4ce5dd8520dee4d36777e77174c1f25c22b2e2`; 4 official R12 DXF drawings of one municipality as the base set; `SET_B1` and `SET_B2` derived from them). That executable predates this release and is not a v0.3.0 build.
 
 Author: 大津 岳広 (Takehiro Otsu).
+
+## Prerequisites
+- **Rust build (`rust/dxf-gate`).** A Rust toolchain with `cargo`. Build with `cargo build --release --locked`; the committed `rust/dxf-gate/Cargo.lock` is used. Direct dependencies: `chrono`, `clap`, `encoding_rs`, `serde_json`, `sha2`, and `windows-sys` (Windows only).
+- **Python (`python/`, `tests/`).** Python 3, standard library only.
+- **Test suites.** All five Python suites invoke the Rust release binary at `rust/dxf-gate/target/release/dxf-gate` (`dxf-gate.exe` on Windows); build it first.
+- **Input files.** No drawing is distributed. Supply your own DXF, JWW, SFC or P21 files; `.gitignore` excludes common CAD file extensions and build output.
+- **No prebuilt binary.** This repository distributes no compiled executable, and no SHA-256 of a v0.3.0 executable is published; the release is source only. SHA-256 values recorded for other `dxf-gate` builds are listed in `docs/PROVENANCE_AND_AUDIT_TRAIL.md` (section "Recorded dxf-gate Executables"); they are separate records and are not stated to be identical to each other or to a v0.3.0 build.
+- **Platform.** Tested on Windows. POSIX was not run.
+
+## Limitations
+- **Scope of formats.** `cad-quarantine` covers JWW version 700 (other versions are `Exit 11`), and the comment layer of SFC and P21 (annotation strings are not extracted). DXF hidden-text quarantine is a later stage. `geom-precheck --kind jww` is a signature check only.
+- **Meaning of a result.** A withheld item is a visibility fact, not an attack verdict. The false-isolation rate has not been measured.
+- **Parity.** Rust/Python parity is shown on the bundled test inputs, not proved in general.
+- **Real drawings.** The checks on 31 JWW, 5 SFC and 5 P21 specimens (claim C9 in the claims map) were run locally; the specimens are not distributed and the run cannot be re-created from this repository.
+- **Papers.** Paper 07 (Jxiv 7600, R003) describes v0.1.0 only. Results of the paper, and any figure measured with another build, are not claims about this release.
+- **SXF direct-reading records.** Verification records of direct SXF reading are not part of the public set. On inquiry or request, they are disclosed individually after confirming redistribution permission and the provenance of the binary used (`f253af7c`).
+- **Not re-checked in this documentation revision.** The counts of claim C9, the PDF files of the papers, and the Jxiv identifier cited above (7600) were not re-checked in the revision of 2026-12-14.
+- **Out of scope.** Authoring or repairing CAD geometry, replacing a licensed Professional Engineer, replacing vendor security patches, and general text or log quarantine (that role belongs to BanDog / SIEVE).
+
+## Verification record (v0.3.0)
+| Check | Result | Commit and environment |
+| :--- | :--- | :--- |
+| `cargo test --locked` | 11 passed (10 existing + 1 added in v0.3.0) | v0.3.0 working tree before commit `30897bc` (run on 2026-12-12); environment not recorded |
+| `test_dxf_profile_matrix.py` / `test_dxf_sieve_paths.py` / `test_dxf_symbol_guard_and_repair.py` / `test_hostile_paths_and_parity.py` | 25 / 35 / 42 PASS lines / 233, all passed, `PANIC=0` | same run as above |
+| `test_cad_quarantine.py` | 44 passed, `PANIC=0` | same run as above |
+| Baseline before `cad-quarantine` | `cargo test` 10 passed; the four existing Python suites 25 / 35 / 42 / 233 | unchanged `main` `8c2594a`, measured 2026-12-12; Windows 11, rustc 1.100.1, Python 3.12.10 |
+
+Re-run for this documentation revision, 2026-12-14: the source of tag `v0.3.0` (`30897bc`) exported to a scratch directory outside the repository; Windows 11 Pro 10.0.26300, rustc 1.100.1, cargo 1.100.1, Python 3.12.10. `cargo build --release --locked`, `cargo clippy --all-targets --locked -- -D warnings` (0 warnings) and `cargo test --locked` (11 passed) succeeded, and the five Python suites passed (25 / 35 / 42 PASS lines / 233 / 44, `PANIC=0`).
+
+Build, test and lint logs of these runs are not distributed in this repository. Reproduction: the commands under "Quick Start", from a checkout of the tag `v0.3.0`.
 
 ## Non-Authority Boundary (`yr.binding/1`)
 This tool is **not** a CAD authoring tool, **not** a substitute for a licensed Professional Engineer (PE), and **not** a substitute for vendor CAD security patches (CVE advisories are cited as motivation only; blocking specific native C++ parser CVEs is not claimed). Every JSON receipt enforces:
@@ -98,4 +128,4 @@ python3 ../../tests/test_hostile_paths_and_parity.py   # hostile paths, exit pre
 - [CAD Quarantine specification](docs/CAD_QUARANTINE.md) | [日本語](docs/CAD_QUARANTINE.ja.md)
 - [Claims-to-Evidence Map](docs/CLAIMS_EVIDENCE_MAP.md) | [SHA-256 manifest](docs/SHA256SUMS.txt)
 - [Bilingual Normative Glossary](docs/BILINGUAL_NORMATIVE_GLOSSARY.md)
-- [Provenance & Audit Trail (EN)](docs/PROVENANCE_AND_AUDIT_TRAIL.md) | [来歴と監査証跡 (JA)](docs/PROVENANCE_AND_AUDIT_TRAIL.ja.md)
+- [Provenance and Verification Trail (EN)](docs/PROVENANCE_AND_AUDIT_TRAIL.md) | [来歴・検証記録 (JA)](docs/PROVENANCE_AND_AUDIT_TRAIL.ja.md)
