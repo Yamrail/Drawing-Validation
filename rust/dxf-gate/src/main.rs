@@ -11,6 +11,7 @@ mod gate;
 mod geom;
 mod pathguard;
 mod process_job;
+mod release_gate;
 mod strict_json;
 mod worker;
 
@@ -121,6 +122,25 @@ enum Commands {
         out_dir: PathBuf,
         #[arg(long)]
         receipt: Option<PathBuf>,
+    },
+    /// Shared-index 10-bit release-gate evaluator (Python/Rust 4,096-state parity)
+    ReleaseGateEval {
+        #[arg(long, default_value = "dxf")]
+        format: String,
+        #[arg(long, default_value = "0x3ff")]
+        observed_mask: String,
+        #[arg(long, default_value_t = false)]
+        stage1_out_of_scope: bool,
+        #[arg(long, default_value_t = false)]
+        dump_matrix: bool,
+    },
+    /// Non-destructive DXF repair + lossless decimal invariance + bit-plumbing release
+    RepairRelease {
+        input_file: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 }
 
@@ -246,6 +266,22 @@ fn main() -> ExitCode {
             out_dir,
             receipt,
         } => dxf_repair::run_repair_batch_cli(&input_dir, &out_dir, receipt.as_deref()),
+        Commands::ReleaseGateEval {
+            format,
+            observed_mask,
+            stage1_out_of_scope,
+            dump_matrix,
+        } => release_gate::run_release_gate_eval_cli(
+            &format,
+            &observed_mask,
+            stage1_out_of_scope,
+            dump_matrix,
+        ),
+        Commands::RepairRelease {
+            input_file,
+            out_dir,
+            json_out,
+        } => release_gate::run_repair_release_cli(&input_file, &out_dir, json_out.as_deref()),
     };
     ExitCode::from(code.clamp(0, 255) as u8)
 }

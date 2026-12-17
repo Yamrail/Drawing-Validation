@@ -1,0 +1,204 @@
+{
+  "total_discovered": 3438,
+  "oversized_skips": 0,
+  "python_replay": {
+    "processed": 3438,
+    "wall_s": 5693.3,
+    "files_per_sec_wall": 0.6,
+    "input_sha256_unchanged_ok": 3438,
+    "input_sha256_unchanged_fail": 0,
+    "verdicts_by_format": {
+      "dxf": {
+        "REJECT": 264,
+        "OPEN_READY": 2978
+      },
+      "sfc": {
+        "OPEN_READY": 109
+      },
+      "p21": {
+        "OPEN_READY": 11,
+        "REJECT": 6
+      },
+      "jww": {
+        "HOLD_MANUAL_REVIEW": 31,
+        "OPEN_READY": 39
+      }
+    },
+    "verdicts_by_bucket": {
+      "Other_Public_Infra_CAD": {
+        "OPEN_READY": 1364,
+        "HOLD_MANUAL_REVIEW": 28,
+        "REJECT": 12
+      },
+      "Other_Drive_CAD": {
+        "OPEN_READY": 415,
+        "REJECT": 6
+      },
+      "Aomori": {
+        "OPEN_READY": 212
+      },
+      "Kobe": {
+        "OPEN_READY": 39,
+        "HOLD_MANUAL_REVIEW": 3
+      },
+      "BanDog_Archive_Other": {
+        "OPEN_READY": 57
+      },
+      "BanDog_Track1_JP_Public_Civil": {
+        "OPEN_READY": 104,
+        "REJECT": 6
+      },
+      "BanDog_Track2_Mfr_CAD": {
+        "OPEN_READY": 986
+      },
+      "BanDog_Track3_GIS_Survey": {
+        "OPEN_READY": 17
+      },
+      "BanDog_Track4_BIM_3D_OSS": {
+        "OPEN_READY": 183,
+        "REJECT": 6
+      }
+    },
+    "exit_codes": {
+      "0": 3137,
+      "10": 270,
+      "11": 31
+    },
+    "bitmask_failure_histogram": {
+      "0x020_CDR_APPLIED": 61,
+      "0x040_WITHHELD_ZERO": 61,
+      "0x080_DECIMAL_INVARIANT": 61,
+      "0x010_STAGE1_CLEAN": 30,
+      "0x100_ENCODING_STRICT": 30
+    },
+    "failure_root_causes": {
+      "jww:JWW_BINARY_HAS_WITHHELD_HIDDEN_TEXT": 31,
+      "dxf:invalid_or_binary_dxf": 16,
+      "p21:stage1_exit_10": 6,
+      "dxf:invalid_dxf_encoding": 6,
+      "dxf:invalid_group_code": 2
+    },
+    "latency_by_format": {
+      "dxf": {
+        "count": 3242,
+        "median_ms": 12728.839,
+        "p95_ms": 16625.358,
+        "p99_ms": 20248.198,
+        "files_per_sec_per_worker": 0.08
+      },
+      "sfc": {
+        "count": 109,
+        "median_ms": 18017.062,
+        "p95_ms": 20519.861,
+        "p99_ms": 21160.568,
+        "files_per_sec_per_worker": 0.06
+      },
+      "p21": {
+        "count": 17,
+        "median_ms": 20173.371,
+        "p95_ms": 29368.988,
+        "p99_ms": 29368.988,
+        "files_per_sec_per_worker": 0.04
+      },
+      "jww": {
+        "count": 70,
+        "median_ms": 16153.847,
+        "p95_ms": 19036.095,
+        "p99_ms": 20010.028,
+        "files_per_sec_per_worker": 0.06
+      }
+    },
+    "dxf_post_fix_failure_root_causes": {
+      "unsupported_dxf_codepage:NONE": 147,
+      "post_repair_integrity_failed:duplicate_definition:LTYPE": 84,
+      "unsupported_dxf_codepage:UNDEFINED": 13,
+      "stage1_dxf_reject:dxf_insunits_in_header_only": 6,
+      "unsupported_dxf_codepage:ANSI_950": 4,
+      "unsupported_dxf_codepage:ANSI_9999": 2,
+      "stage1_dxf_reject:dxf_p1_no_utf8_codepage_mismatch": 2,
+      "unsupported_dxf_codepage:ANSI_949": 2,
+      "unsupported_dxf_codepage:MAC-ROMAN": 2,
+      "unsupported_dxf_codepage:DOS850": 2
+    },
+    "dxf_post_fix_bitmask_failures": {
+      "0x040_WITHHELD_ZERO": 264,
+      "0x010_STAGE1_CLEAN": 180,
+      "0x020_CDR_APPLIED": 180,
+      "0x080_DECIMAL_INVARIANT": 180,
+      "0x100_ENCODING_STRICT": 180
+    },
+    "dxf_post_fix_verdicts_by_bucket": {
+      "Other_Public_Infra_CAD": {
+        "REJECT": 103,
+        "OPEN_READY": 1228
+      },
+      "Other_Drive_CAD": {
+        "OPEN_READY": 359,
+        "REJECT": 52
+      },
+      "Aomori": {
+        "OPEN_READY": 120
+      },
+      "Kobe": {
+        "OPEN_READY": 7,
+        "REJECT": 14
+      },
+      "BanDog_Archive_Other": {
+        "REJECT": 11,
+        "OPEN_READY": 46
+      },
+      "BanDog_Track1_JP_Public_Civil": {
+        "OPEN_READY": 59,
+        "REJECT": 51
+      },
+      "BanDog_Track2_Mfr_CAD": {
+        "OPEN_READY": 984,
+        "REJECT": 2
+      },
+      "BanDog_Track3_GIS_Survey": {
+        "OPEN_READY": 16,
+        "REJECT": 1
+      },
+      "BanDog_Track4_BIM_3D_OSS": {
+        "REJECT": 30,
+        "OPEN_READY": 159
+      }
+    }
+  },
+  "rust_dxf_replay": {
+    "processed": 3242,
+    "wall_s": 90.04,
+    "input_sha256_unchanged_ok": 3242,
+    "input_sha256_unchanged_fail": 0,
+    "verdicts": {
+      "REJECT": 264,
+      "OPEN_READY": 2978
+    },
+    "exit_codes": {
+      "0": 2978,
+      "10": 264
+    },
+    "bitmask_failure_histogram": {
+      "0x010_STAGE1_CLEAN": 264,
+      "0x020_CDR_APPLIED": 264,
+      "0x040_WITHHELD_ZERO": 264,
+      "0x080_DECIMAL_INVARIANT": 264,
+      "0x100_ENCODING_STRICT": 264
+    },
+    "latency_ms": {
+      "median_ms": 191.524,
+      "p95_ms": 415.178,
+      "p99_ms": 807.968,
+      "count": 3242,
+      "files_per_sec_wall": 36.01
+    },
+    "python_vs_rust_parity_mismatches": 0,
+    "parity_diff_breakdown": {}
+  },
+  "parity_fix_revision": {
+    "before_mismatches": 248,
+    "intermediate_after_stage1_and_codepage_fix": 95,
+    "after_full_symbol_spans_and_duplicate_def_fix": 0,
+    "dxf_total": 3242
+  }
+}

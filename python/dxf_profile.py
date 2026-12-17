@@ -208,20 +208,12 @@ def _parse_strict_ascii_i32(b: bytes) -> int | None:
 
 
 def _split_lines_bytes(raw: bytes) -> list[bytes]:
-    out: list[bytes] = []
-    start = 0
-    n = len(raw)
-    i = 0
-    while i < n:
-        if raw[i] == 0x0A:
-            end = i - 1 if (i > start and raw[i - 1] == 0x0D) else i
-            out.append(raw[start:end])
-            start = i + 1
-        i += 1
-    if start < n:
-        end = n - 1 if (n > start and raw[n - 1] == 0x0D) else n
-        out.append(raw[start:end])
-    return out
+    if not raw:
+        return []
+    parts = raw.split(b"\n")
+    if raw.endswith(b"\n"):
+        parts.pop()
+    return [p[:-1] if p.endswith(b"\r") else p for p in parts]
 
 
 def _validate_cp932_bytes(data: bytes) -> int | None:
