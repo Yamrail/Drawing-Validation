@@ -13,7 +13,7 @@
 
 ## Shared-Index Bit Plumbing Layout
 
-Release decisions and exit codes are computed via a single shared-index bitmask table (`FORMAT_REQUIRED_MASKS[format_id]`) and a single bitwise containment check `(observed_mask & required_mask) == required_mask` (arithmetic tensor geometry / shared-index bit plumbing):
+Release decisions and exit codes are computed via a single shared-index bitmask table (`FORMAT_REQUIRED_MASKS[format_id]`) and a single bitwise containment check `(observed_mask & required_mask) == required_mask` (classical 10-bit shared-index bitmask plumbing; `atg_theorem_claim: NOT_APPLICABLE`):
 
 | Bit | Mask | Name | Invariant |
 |---:|---|---|---|

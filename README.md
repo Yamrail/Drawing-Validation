@@ -1,9 +1,10 @@
 # YamRail/Drawing-Validation
 
 > **Language:** English (Authoritative) | [日本語 (Companion)](README.ja.md)  
-> **License:** GNU AGPL-3.0-or-later ([LICENSE](LICENSE) | [NOTICE](NOTICE) | [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md))
+> **License:** GNU AGPL-3.0-or-later ([LICENSE](LICENSE) | [NOTICE](NOTICE) | [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md))  
+> **Governance Status:** `verdict: HOLD` | `authority_effect: NONE` | `canonical_effect: NONE` | `human_gate: HUMAN_ONLY` | `atg_theorem_claim: NOT_APPLICABLE` | Open blockers (Ingridge OS / CIEP plane): `BLOCKER-01..04` (`OPEN`).
 
-**YamRail/Drawing-Validation** is a **CAD drawing ingress quarantine and format/geometry validation suite** for **DXF, JWW, SFC and P21** drawings. It has two entry points: `cad-quarantine` (deterministic separation of text a reader can see from text a reader cannot see in JWW, SFC and P21; DXF follows in a later stage) and `geom-precheck` (format and geometry validation, for DXF from `MC0.0` through `AC1032`, 1982–2026, plus Binary DXF). Both are fail-closed, implemented in **Rust** (`rust/dxf-gate`, standalone single binary) and **Python** (`python/`, standard library only), with Rust/Python parity verified by the test suites.
+**YamRail/Drawing-Validation** is a **two-stage CAD drawing ingress quarantine, non-destructive symbol/comment repair, and format/geometry validation suite** for **DXF, JWW, SFC and P21** drawings. Stage 1 provides `cad-quarantine` and `geom-precheck`; Stage 2 provides [`python/cad_repair_release.py`](python/cad_repair_release.py) and `dxf-gate repair-release` ([`docs/CAD_REPAIR_AND_RELEASE.md`](docs/CAD_REPAIR_AND_RELEASE.md), anonymized 3,438-file replay evidence in [`docs/evidence/REAL_CORPUS_REPLAY_SUMMARY.md`](docs/evidence/REAL_CORPUS_REPLAY_SUMMARY.md)). **No CAD geometric repair** is performed (symbol-table name repair and SFC/P21 free-comment removal only; coordinates preserve `Decimal delta == 0.0`). Both stages are fail-closed, implemented in **Rust** (`rust/dxf-gate`) and **Python** (`python/`, standard library only), with 3,242/3,242 DXF exact parity (0 mismatches).
 
 **Scope.** This repository is deliberately about CAD drawings. It is not a general text or log quarantine framework: that role belongs to BanDog / SIEVE, which are separate. The `gate`, `worker-run` and `calc` subcommands are supporting stages that consume this suite's receipts and run isolated solvers; they are not a general-purpose quarantine either.
 
@@ -77,7 +78,7 @@ Author: 大津 岳広 (Takehiro Otsu).
 - **Real drawings.** The checks on 31 JWW, 5 SFC and 5 P21 specimens (claim C9 in the claims map) were run locally; the specimens are not distributed and the run cannot be re-created from this repository.
 - **Papers.** Paper 07 (Jxiv 7600, R003) describes v0.1.0 only. Results of the paper, and any figure measured with another build, are not claims about this release.
 - **SXF direct-reading records.** Verification records of direct SXF reading are not part of the public set. On inquiry or request, they are disclosed individually after confirming redistribution permission and the provenance of the binary used (`f253af7c`).
-- **Not re-checked in this documentation revision.** The counts of claim C9, the PDF files of the papers, and the Jxiv identifier cited above (7600) were not re-checked in the revision of 2026-12-14.
+- **Not re-checked in this documentation revision.** The counts of claim C9, the PDF files of the papers, and the Jxiv identifier cited above (7600) were not re-checked in the documentation revision of 2026-12-19 (Stage 2 repair/release & 3,242-DXF parity added post-v0.3.0; see `docs/CAD_REPAIR_AND_RELEASE.md` and `docs/evidence/REAL_CORPUS_REPLAY_SUMMARY.md`).
 - **Out of scope.** Authoring or repairing CAD geometry, replacing a licensed Professional Engineer, replacing vendor security patches, and general text or log quarantine (that role belongs to BanDog / SIEVE).
 
 ## Verification record (v0.3.0)
@@ -125,7 +126,8 @@ python3 ../../tests/test_hostile_paths_and_parity.py   # hostile paths, exit pre
 ```
 
 ## Documentation
-- [CAD Quarantine specification](docs/CAD_QUARANTINE.md) | [日本語](docs/CAD_QUARANTINE.ja.md)
+- [Post-Quarantine CAD Repair & Release Specification (Stage 2)](docs/CAD_REPAIR_AND_RELEASE.md) | [Real-Corpus Replay Evidence (3,438 files, anonymized)](docs/evidence/REAL_CORPUS_REPLAY_SUMMARY.md)
+- [CAD Quarantine specification (Stage 1)](docs/CAD_QUARANTINE.md) | [日本語](docs/CAD_QUARANTINE.ja.md)
 - [Claims-to-Evidence Map](docs/CLAIMS_EVIDENCE_MAP.md) | [SHA-256 manifest](docs/SHA256SUMS.txt)
 - [Bilingual Normative Glossary](docs/BILINGUAL_NORMATIVE_GLOSSARY.md)
 - [Provenance and Verification Trail (EN)](docs/PROVENANCE_AND_AUDIT_TRAIL.md) | [来歴・検証記録 (JA)](docs/PROVENANCE_AND_AUDIT_TRAIL.ja.md)
