@@ -11,7 +11,7 @@ Shared-Index Bit Plumbing:
   against a per-format `FORMAT_REQUIRED_MASKS[format_id]` table via a single bitwise containment
   check: `(observed_mask & required_mask) == required_mask`.
 
-Exit codes (precedence 13 > 12 > 11 > 10 > 0):
+Exit codes (precedence 13 > 12 > 0 > 11 > 10):
   0  OPEN_READY (repaired/verified artifact written to --out-dir)
   10 REJECT (malformed / unparseable input or post-repair verification failure)
   11 HOLD_MANUAL_REVIEW (out-of-scope version or JWW binary with withheld hidden text)
