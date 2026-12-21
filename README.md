@@ -1,133 +1,111 @@
-# YamRail/Drawing-Validation
+# Drawing-Validation — Two-Stage CAD Quarantine, Repair & Release Suite
 
-> **Language:** English (Authoritative) | [日本語 (Companion)](README.ja.md)  
-> **License:** GNU AGPL-3.0-or-later ([LICENSE](LICENSE) | [NOTICE](NOTICE) | [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md))  
-> **Governance Status:** `verdict: HOLD` | `authority_effect: NONE` | `canonical_effect: NONE` | `human_gate: HUMAN_ONLY` | `atg_theorem_claim: NOT_APPLICABLE` | Open blockers (Ingridge OS / CIEP plane): `BLOCKER-01..04` (`OPEN`).
+A defence-only, deterministic, non-destructive two-stage pipeline for CAD drawings (**DXF / JWW / SFC / P21**). Original input files are never modified; repaired or verified outputs are written atomically to a separate directory (`repaired_out/`) with explicit provenance and audit receipts. It contains no attack tooling and no real third-party drawings.
 
-**YamRail/Drawing-Validation** is a **two-stage CAD drawing ingress quarantine, non-destructive symbol/comment repair, and format/geometry validation suite** for **DXF, JWW, SFC and P21** drawings. Stage 1 provides `cad-quarantine` and `geom-precheck`; Stage 2 provides [`python/cad_repair_release.py`](python/cad_repair_release.py) and `dxf-gate repair-release` ([`docs/CAD_REPAIR_AND_RELEASE.md`](docs/CAD_REPAIR_AND_RELEASE.md), anonymized 3,438-file replay evidence in [`docs/evidence/REAL_CORPUS_REPLAY_SUMMARY.md`](docs/evidence/REAL_CORPUS_REPLAY_SUMMARY.md)). **No CAD geometric repair** is performed (symbol-table name repair and SFC/P21 free-comment removal only; coordinates preserve `Decimal delta == 0.0`). Both stages are fail-closed, implemented in **Rust** (`rust/dxf-gate`) and **Python** (`python/`, standard library only), with 3,242/3,242 DXF exact parity (0 mismatches).
+- **Canonical upstream:** [`Yamrail/Drawing-Validation`](https://github.com/Yamrail/Drawing-Validation/commit/6ebc13bde3d1cafa2a26ff8d618f489b4329ae08) at pinned commit `6ebc13bde3d1cafa2a26ff8d618f489b4329ae08` (Release `v0.3.0` / `v0.3.0-docs.1` frozen under `drawing-validation-v0.3.0/`; latest snapshot with Stage 2 post-quarantine repair, 0-mismatch DXF parity, and release gate under `repo_snapshot/`).
+- **Language & Governance Policy:** English is the **primary / authoritative** text; Japanese summary follows as **secondary / non-authoritative** (if any discrepancy exists, **English prevails**). **Governance Status**: `verdict: HOLD` | `authority_effect: NONE` | `canonical_effect: NONE` | `human_gate: HUMAN_ONLY` | `atg_theorem_claim: NOT_APPLICABLE` | Open blockers (Ingridge OS / CIEP plane): `BLOCKER-01..04` (`OPEN`). Releasing any `HOLD_MANUAL_REVIEW` (exit `11`) item is strictly **`HUMAN_ONLY`**.
+- **License:** GNU AGPL-3.0-or-later (see `LICENSE` and `NOTICE` in the tree).
+- **Zero-dependency runtime:** Python 3.11+ standard library only (`python/`); Rust single binary (`rust/dxf-gate/`).
 
-**Scope.** This repository is deliberately about CAD drawings. It is not a general text or log quarantine framework: that role belongs to BanDog / SIEVE, which are separate. The `gate`, `worker-run` and `calc` subcommands are supporting stages that consume this suite's receipts and run isolated solvers; they are not a general-purpose quarantine either.
+---
 
-## Why This Exists
-Across 44 years of DXF releases, character encoding contracts split sharply at `AC1021` (AutoCAD 2007):
-- **`AC1009`–`AC1018` (`DXF-P1-CODEPAGE`):** Legacy code-page encodings (e.g., CP932 / `ANSI_932` in Japanese public-sector drawings; `$DWGCODEPAGE` may be omitted in R12 exports). Naively converting legacy `AC1009` drawings to UTF-8 for LLM/AI pipelines can trigger AutoCAD `AUDIT` errors and rendered plot divergence (observed in 3 of 4 and 4 of 4 tested `SET_B1` drawings, respectively); naive UTF-8 + LF + `$INSUNITS` text normalization can abort loading (`ErrorStatus=53`, observed in 4 of 4 tested `SET_B2` drawings).
-- **`AC1021`–`AC1032` (`DXF-P2-UTF8`):** Strict UTF-8 required regardless of legacy `$DWGCODEPAGE` decoys.
-- **`MC0.0`–`AC1006` (`DXF-P0-LEGACY-ASCII`):** Strict 7-bit ASCII (no UTF-8 BOM, no `>= 0x80` bytes).
-- **Binary DXF (`DXF-PBIN-BINARY`):** 22-byte sentinel (`AutoCAD Binary DXF\r\n\x1a\x00`) plus `SECTION` start and `EOF` terminator framing check.
-- **Unknown / Corrupt (`DXF-PUNK-FAIL-CLOSED`):** Unknown `$ACADVER` (e.g., `AC009`, `AC9999`) returns `Exit 11 (OUT_OF_SCOPE)` when sole failure; missing/corrupt or combined violations return `Exit 10 (REJECT)`.
+## Two-Stage Pipeline (`Inspect/Quarantine -> Repair -> Verified Release`)
 
-## CAD Quarantine (`cad-quarantine`, stage 1: JWW, SFC, P21)
-`dxf-gate cad-quarantine <file> [--format auto|jww|sfc|p21] [--json-out PATH] [--text-out PATH]` (Python twin: `python/cad_quarantine.py`) is a Gate 1 command with its own exit rules: `0` structurally valid (hidden items are reported as advisories, not rejected), `10` malformed, `11` JWW version other than 700, `12` I/O or usage, `13` hostile output path. For **JWW (version 700)** the file is parsed completely and text on hidden layer groups or hidden layers is *withheld*: reported by offset, size and SHA-256 only, never echoed; the rest is visible text. For **SFC/P21** only the comment layer is checked (free comments are withheld; annotation strings inside the entities are not extracted). The receipt keeps the schema `yamrail.geom_precheck.v1` and adds one optional key, `cad_quarantine`, so `dxf-gate gate --geom-receipt` accepts it. `geom-precheck --kind jww` (signature check only) is unchanged. Details, limits and the CP932 decoding boundary: [docs/CAD_QUARANTINE.md](docs/CAD_QUARANTINE.md). Tests use synthetic files only; no real drawing is distributed.
+1. **Stage 1 — Non-Destructive Ingress Quarantine (`cad-quarantine` / `geom-precheck`)**:
+   - Inspects untrusted CAD files (`.dxf`, `.jww`, `.sfc`, `.p21`, `.step`, `.stl`) without executing viewers or macros.
+   - Separates visible text from hidden-layer text (JWW v700) and free comments (SFC/P21), reporting withheld content strictly by SHA-256 hash only (`yamrail.geom_precheck.v1`).
+2. **Stage 2 — Post-Quarantine Repair, Invariant Verification & Release Handoff (`cad_repair_release.py` & `dxf-gate repair-release`)**:
+   - Consumes quarantined inputs non-destructively (verifying `input_sha256` unchanged before and after), writes repaired artifacts atomically to `--out-dir` (`repaired_out/`), re-verifies invariants, and emits `yr.cad_repair_release.v1` receipts (`OPEN_READY` exit `0` vs. `HOLD_MANUAL_REVIEW` exit `11` vs. `REJECT` exit `10`).
+   - Python reference: [`repo_snapshot/python/cad_repair_release.py`](repo_snapshot/python/cad_repair_release.py)
+   - Rust native gate: [`repo_snapshot/rust/dxf-gate/src/release_gate.rs`](repo_snapshot/rust/dxf-gate/src/release_gate.rs)
+   - Automated tests: [`repo_snapshot/tests/test_cad_repair_release.py`](repo_snapshot/tests/test_cad_repair_release.py)
+   - Specification & bitmask layout: [`repo_snapshot/docs/CAD_REPAIR_AND_RELEASE.md`](repo_snapshot/docs/CAD_REPAIR_AND_RELEASE.md)
 
-## Structural & Safety Guards
-- Structural CP932 byte state machine + per-line UTF-8 Japanese mis-encoding guard in `DXF-P1-CODEPAGE`. The CP932 byte check runs only when `$DWGCODEPAGE` declares a 932/Shift-JIS code page; the UTF-8 guard runs on all `DXF-P1-CODEPAGE` files, including R12 exports without `$DWGCODEPAGE`. The `$DWGCODEPAGE` branches are fixed (see the table under "Hardening"): absent or empty means *undeclared* (accepted, CP932 byte check not run, symbol names decoded as CP932, advisory emitted); an exact CP932-family name (`ANSI_932`, `DOS932`, `CP932`, `MS932`, `WINDOWS-31J`, `SJIS`, `SHIFT_JIS`, `SHIFT-JIS`, `SHIFTJIS`, `X-SJIS`, ASCII case-insensitive, surrounding ASCII blanks ignored) selects the CP932 check; a value that is non-ASCII or contains `932`/`SJIS`/`SHIFT`/`JIS` without being an exact member is *unrecognized* and rejected under `DXF-P1-CODEPAGE`; a duplicate non-empty `$DWGCODEPAGE` is rejected. Single bytes `0xA0` and `0xFD`–`0xFF` are rejected as CP932 in both implementations.
-- `TABLES` structural guard: rejects illegal group code `65` in non-`VPORT` records while exempting legitimate R2000+ `VPORT` records; flags unclosed `TABLE`/`SECTION` and missing `EOF`.
-- Duplicate `$ACADVER` header rejection and odd-line truncation detection.
-- Strict finite `f64` coordinate guard on primary coordinate/real group codes (`10..=59`, `140..=149`, `210..=239`), blocking `NAN`, `-INF`, MSVC `1.#IND`/`-1.#IND00`/`1.#QNAN0`/`1.#SNAN`/`1.#INF00`, `NAN(IND)`, and `1E999` overflow.
-- CP932/UTF-8-aware symbol table name guard (`dxf_valid_symbol_names`): decodes `BLOCK`/`INSERT`/`TABLES`/`ENTITIES` symbol names in the resolved code page **before** validating forbidden characters and the R12 31-byte encoded length limit, preventing false positives on CP932 multibyte trail bytes (`表`=95 5C, `ポ`=83 7C, `ミ`=83 7E, `ソ`=83 5C, `能`=94 5C).
-- Deterministic, fail-closed symbol-name Content Disarm & Reconstruction (`dxf-gate repair` / `dxf-gate repair-batch`): bijective collision-free renaming with CP932 char-boundary truncation, atomic `BLOCK`/`INSERT`/`TABLES`/`ENTITIES` propagation, byte-for-byte preservation of everything other than the repaired symbol names and their references (geometry and text content are unchanged; header variables that name a symbol, such as `$CLAYER`, `$CELTYPE`, `$TEXTSTYLE` and `$DIMSTYLE`, are rewritten with it), strict refusal of non-repairable defects (NaN/Inf, truncated EOF, Binary DXF, undecodable bytes, in-place paths), and auditable `yr.dxf_repair_receipt/1` JSON receipts.
-- Every output path (`gate --json-out`, `geom-precheck --json-out`, `repair --out` / `--receipt`, `repair-batch --out-dir` / `--receipt`) is checked before anything is written; `worker-run --input` / `--output-json` are checked the same way before the worker starts (the output file itself is written by the worker and then read and hashed; `--timeout` must be `1..=600`, a pre-existing output file is refused with `12`, a size argument below `--min-mesh-size` is `11`, and a worker command token that escapes `--work-dir` is `13`). This also applies when the input of `geom-precheck` is unreadable. Refused with `Exit 13 (SECURITY_VIOLATION)`: `..` components, UNC and network paths including mixed-separator prefixes such as `\/host`, the NT device and verbatim namespaces (`\\.\`, `\\?\`, `\??\`), drive-relative paths, and any existing symlink or junction component; on Windows additionally trailing dots/spaces, `:` (alternate data streams), the characters `<>"|?*`, control characters and reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, `CONIN$`, `CONOUT$`, `CLOCK$`, with or without an extension).
-- Files are written atomically: a temporary file with a process- and time-specific name is created exclusively (`create_new` / `O_EXCL`, bounded retries, never written through an existing name) in the destination directory and then renamed over the target (`MoveFileExW` / `rename`); an existing name is never written through. Output that is the same file as an input or evidence file (hard link, case or separator alias) is detected by volume serial and file index (Windows) or device and inode (POSIX), not by path text.
-- **A refusal may not write a receipt, so callers must always decide on the exit code.** A receipt left over from an earlier run can remain at the same path. A receipt that cannot be written is never silent: it is reported on `stderr` and in the record, and an otherwise successful run becomes `Exit 12`.
-- `repair` returns `11` when the only refusal is an out-of-scope version and `10` for other refused input, `13` for hostile paths and `12` for I/O errors. `repair-batch` returns the worst per-file code under the same precedence, returns `12` (nothing written) when the input directory contains no `.dxf` file, refuses (`13`, nothing written) any batch that contains a symlink or junction `.dxf` entry, and on Windows refuses (`10`) input names that differ only by case.
-- 3-stage serial SIEVE gate (`dxf-gate gate`) with monotonic exit precedence (`13 > 11 > 10 > 12 > 0`), TOCTOU SHA-256 re-verification, secret non-echo redaction, and Win32 JobObject orphan-grandchild reaping.
+### Format-Specific Guarantees
+- **SFC / P21 (`.sfc`, `.p21`)**: Strips free `/* ... */` comments outside `/*SXF ... SXF*/` blocks and string literals, preserves strict CP932 / P21 pure-ASCII encoding, re-runs Stage 1 `cad_quarantine` (`withheld_count == 0`), and enforces entity count & exact `Decimal` numeric sum invariance (`delta == 0.0`).
+- **DXF (`.dxf`)**: Enforces Stage 1 version/codepage profile validation (`dxf_profile`), deterministic collision-free symbol-table repair across all 5 DXF sections (`HEADER` / `TABLES` / `BLOCKS` / `ENTITIES` / `OBJECTS`), duplicate-definition integrity verification, UTF-8 / CP932 / `ANSI_1252` profile parity, CRLF/LF preservation, and exact entity/coordinate sum invariance (`delta == 0.0`).
+- **JWW (`.jww`, version 700)**: Byte-identical release (`OPEN_READY`, exit `0`) when `withheld_count == 0`; fail-closed hold (`HOLD_MANUAL_REVIEW`, exit `11`) when hidden-layer text is present (no lossy binary mutation; hidden text is never echoed).
 
-## Hardening (v0.2.0, relative to v0.1.0)
-Exit precedence is `13 > 11 > 10 > 12 > 0` for every subcommand (`gate`, `geom-precheck`, `repair`, `repair-batch`, `worker-run`); the code is the worst of all conditions found.
-- **Usage errors are `Exit 12`, never `2`.** An unknown or missing argument, a value outside the allowed set (`--kind`, `--adapter`), an unparsable number, an unknown flag or subcommand, a flag-name abbreviation, or a single-value flag given twice prints a `yamrail.cli_usage_error.v1` record (`violated_rule = "USAGE_ERROR"`) on `stdout` and a message on `stderr`. A flag value that starts with `-` (other than a lone `-`, or a negative integer after `--timeout`) is a usage error, an empty path value is a usage error, and a lone surrogate in a text-valued flag is a usage error. Only `--evidence-artifact`, `--forbidden-key` and `--parent-receipt` may be repeated. `--help` exits `0`, and `--version` exits `0` for the top-level `dxf-gate` command only (on subcommands and in the Python scripts it is a usage error). `--timeout` accepts an optionally signed ASCII integer in the 64-bit range (a value outside `1..=300` is `INVALID_TIMEOUT`, anything else is a usage error), and the child command must follow a literal `--`. Rust and Python behave identically for `gate` and `geom-precheck`.
-- `gate` without a child command still scans declared evidence artifacts: a leak is `13` with a receipt; otherwise `12` (`MISSING_CHILD_CMD`). Resolved Known limitations 1–3 of the v0.1.0 notes: hard-link `--json-out` is detected (`JSON_OUT_COLLISION`, `12`), a hostile `--json-out` is `13` (`JSON_OUT_HOSTILE_PATH`) and writes nothing, and the missing-child case no longer exits `2`; Python receipts carry `gate_stage`, `verdict`, `violated_rule` and `retryable` like the Rust receipts.
-- Entry guards (same order and rule names in both implementations): blank `--gate-id` / `--source-skill` / `--source-commit` → `INVALID_ARGUMENT`; `--timeout` outside `1..=300` → `INVALID_TIMEOUT`; missing child → `MISSING_CHILD_CMD`; empty child argument, or a Windows `.bat`/`.cmd` child → `INVALID_CHILD_CMD` (all `12`).
-- Strictness: the Gate 1 receipt must be valid UTF-8 and valid JSON; a parent receipt whose `verdict` is not a string or whose `exit_code` is not the integer `0` counts as taint; JSON nesting is limited to 64 containers around a value (a document of 65 nested empty arrays is accepted, 66 nested arrays or 65 around a scalar are rejected, identically in both implementations), lone surrogates are rejected, `\u` escapes in the leak scan need exactly four ASCII hex digits, integers beyond 64 bits are read as floats, duplicate keys and `NaN`/`Infinity` are rejected; status and STEP/STL keyword comparisons use ASCII-only case folding and trimming (no Unicode folding, so `ſ` is not `s`).
-- Resource caps: input files 1 GiB, evidence artifacts 256 MiB, receipts read by `gate` / `worker-run` and JSON documents (`geom-precheck` JSON input, `calc` input) 16 MiB each (they are parsed into memory), child standard output and standard error 16 MiB each (exceeding it kills the child: `CHILD_OUTPUT_TOO_LARGE`, `12`). The `calc` subcommands (`tolerance-stackup`, `machine-sizing`, `margin-check`) read one JSON file and return `10`/`11`/`12`. Non-regular inputs (directories, devices, reserved names) are refused immediately with `12` (`INPUT_UNREADABLE`).
-- Known limitations: the time between a path check and the write is not locked (a concurrent local attacker with write access to the destination directory is out of scope); concurrent runs writing the same output are safe (each write is atomic, no torn files, no leftover temporary files) but the last writer wins; reserved-name and `:` rules are not applied on non-Windows platforms.
+---
 
-| `$DWGCODEPAGE` | Profile P1 (`AC1009`–`AC1018`) | Symbol-name decoding |
-| :--- | :--- | :--- |
-| absent or empty | accepted; CP932 byte check not run; advisory "encoding undeclared" | CP932 |
-| exact CP932-family name | CP932 byte state machine runs | CP932 |
-| other ASCII name (e.g. `ANSI_1252`) | accepted; CP932 byte check not run | that code page where supported |
-| non-ASCII, or inexact 932/SJIS/SHIFT/JIS name | rejected (`dxf_p1_dwgcodepage_recognized`) | n/a |
-| duplicate non-empty | rejected (`dxf_no_duplicate_dwgcodepage`) | n/a |
-| any value under P2 (`AC1021`+) | ignored (strict UTF-8 applies) | UTF-8 |
+## Shared-Index Bit Plumbing (10-Bit Deterministic State Table)
 
-## Version correspondence
-| Item | Identifier |
-| :--- | :--- |
-| Paper 07 (SXF → Jw_cad → DXF quarantine gate), Jxiv | submission 7600, revision R003 |
-| Public release described by the paper | v0.1.0, commit `41df84087409e99be08d9e2fed0ccecadc3d5cc0` |
-| This release | v0.3.0; the "Hardening" behaviour (v0.2.0) and the `cad-quarantine` command (v0.3.0) are not part of v0.1.0 |
+> **ATG Theorem Claim**: **`NOT_APPLICABLE`** — this 10-bit `BITMASK_AND_EQ` lookup is a classical branchless state-table implementation, **not** an Arithmetic Tensor Geometry lower-bound theorem proof.
 
-The package and `--version` string read `0.3.0`. The paper describes v0.1.0 only; the v0.1.0 tag and history are unchanged.
+To eliminate fragile multi-branch policy routing, both Python and Rust evaluate all release decisions through a single shared-index bitmask state table (`FORMAT_REQUIRED_MASKS[format_id] = 0x3FF`, 10 deterministic gate bits `0x001..0x200`) and a single bitwise containment check:
 
-The "3 of 4" and "4 of 4" observations in "Why This Exists" were made on municipal drawings that are not distributed with this repository and cannot be reproduced from it. They come from the paired measurement "Stage 3-R2" of 2026-12-05 (Windows 11 x86_64; AutoCAD 2026, `accoreconsole.exe` W.74.0.0; `dxf-gate.exe` identified by SHA-256 `724d9c6ef401a3af34c515e00a4ce5dd8520dee4d36777e77174c1f25c22b2e2`; 4 official R12 DXF drawings of one municipality as the base set; `SET_B1` and `SET_B2` derived from them). That executable predates this release and is not a v0.3.0 build.
-
-Author: 大津 岳広 (Takehiro Otsu).
-
-## Prerequisites
-- **Rust build (`rust/dxf-gate`).** A Rust toolchain with `cargo`. Build with `cargo build --release --locked`; the committed `rust/dxf-gate/Cargo.lock` is used. Direct dependencies: `chrono`, `clap`, `encoding_rs`, `serde_json`, `sha2`, and `windows-sys` (Windows only).
-- **Python (`python/`, `tests/`).** Python 3, standard library only.
-- **Test suites.** All five Python suites invoke the Rust release binary at `rust/dxf-gate/target/release/dxf-gate` (`dxf-gate.exe` on Windows); build it first.
-- **Input files.** No drawing is distributed. Supply your own DXF, JWW, SFC or P21 files; `.gitignore` excludes common CAD file extensions and build output.
-- **No prebuilt binary.** This repository distributes no compiled executable, and no SHA-256 of a v0.3.0 executable is published; the release is source only. SHA-256 values recorded for other `dxf-gate` builds are listed in `docs/PROVENANCE_AND_AUDIT_TRAIL.md` (section "Recorded dxf-gate Executables"); they are separate records and are not stated to be identical to each other or to a v0.3.0 build.
-- **Platform.** Tested on Windows. POSIX was not run.
-
-## Limitations
-- **Scope of formats.** `cad-quarantine` covers JWW version 700 (other versions are `Exit 11`), and the comment layer of SFC and P21 (annotation strings are not extracted). DXF hidden-text quarantine is a later stage. `geom-precheck --kind jww` is a signature check only.
-- **Meaning of a result.** A withheld item is a visibility fact, not an attack verdict. The false-isolation rate has not been measured.
-- **Parity.** Rust/Python parity is shown on the bundled test inputs, not proved in general.
-- **Real drawings.** The checks on 31 JWW, 5 SFC and 5 P21 specimens (claim C9 in the claims map) were run locally; the specimens are not distributed and the run cannot be re-created from this repository.
-- **Papers.** Paper 07 (Jxiv 7600, R003) describes v0.1.0 only. Results of the paper, and any figure measured with another build, are not claims about this release.
-- **SXF direct-reading records.** Verification records of direct SXF reading are not part of the public set. On inquiry or request, they are disclosed individually after confirming redistribution permission and the provenance of the binary used (`f253af7c`).
-- **Not re-checked in this documentation revision.** The counts of claim C9, the PDF files of the papers, and the Jxiv identifier cited above (7600) were not re-checked in the documentation revision of 2026-12-19 (Stage 2 repair/release & 3,242-DXF parity added post-v0.3.0; see `docs/CAD_REPAIR_AND_RELEASE.md` and `docs/evidence/REAL_CORPUS_REPLAY_SUMMARY.md`).
-- **Out of scope.** Authoring or repairing CAD geometry, replacing a licensed Professional Engineer, replacing vendor security patches, and general text or log quarantine (that role belongs to BanDog / SIEVE).
-
-## Verification record (v0.3.0)
-| Check | Result | Commit and environment |
-| :--- | :--- | :--- |
-| `cargo test --locked` | 11 passed (10 existing + 1 added in v0.3.0) | v0.3.0 working tree before commit `30897bc` (run on 2026-12-12); environment not recorded |
-| `test_dxf_profile_matrix.py` / `test_dxf_sieve_paths.py` / `test_dxf_symbol_guard_and_repair.py` / `test_hostile_paths_and_parity.py` | 25 / 35 / 42 PASS lines / 233, all passed, `PANIC=0` | same run as above |
-| `test_cad_quarantine.py` | 44 passed, `PANIC=0` | same run as above |
-| Baseline before `cad-quarantine` | `cargo test` 10 passed; the four existing Python suites 25 / 35 / 42 / 233 | unchanged `main` `8c2594a`, measured 2026-12-12; Windows 11, rustc 1.100.1, Python 3.12.10 |
-
-Re-run for this documentation revision, 2026-12-14: the source of tag `v0.3.0` (`30897bc`) exported to a scratch directory outside the repository; Windows 11 Pro 10.0.26300, rustc 1.100.1, cargo 1.100.1, Python 3.12.10. `cargo build --release --locked`, `cargo clippy --all-targets --locked -- -D warnings` (0 warnings) and `cargo test --locked` (11 passed) succeeded, and the five Python suites passed (25 / 35 / 42 PASS lines / 233 / 44, `PANIC=0`).
-
-Build, test and lint logs of these runs are not distributed in this repository. Reproduction: the commands under "Quick Start", from a checkout of the tag `v0.3.0`.
-
-## Non-Authority Boundary (`yr.binding/1`)
-This tool is **not** a CAD authoring tool, **not** a substitute for a licensed Professional Engineer (PE), and **not** a substitute for vendor CAD security patches (CVE advisories are cited as motivation only; blocking specific native C++ parser CVEs is not claimed). Every JSON receipt enforces:
-`authority_effect = "NONE"`, `canonical_effect = "NONE"`, `human_gate = "NOT_EXECUTED"`, `external_effect_allowed = false`.
-
-## Quick Start
-```bash
-# Build standalone Rust CLI (permissively licensed direct dependencies only)
-cd rust/dxf-gate
-cargo build --release --locked
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
-
-# Validate a DXF file (Rust & Python reference)
-./target/release/dxf-gate geom-precheck path/to/drawing.dxf
-python3 ../../python/geom_precheck.py path/to/drawing.dxf
-
-# CAD quarantine for JWW / SFC / P21 (Rust & Python reference)
-./target/release/dxf-gate cad-quarantine path/to/drawing.jww --json-out receipt.json --text-out visible.txt
-python3 ../../python/cad_quarantine.py path/to/drawing.sfc
-
-# Deterministic symbol-name repair (single file & batch, fail-closed)
-./target/release/dxf-gate repair path/to/input.dxf --out path/to/repaired.dxf --receipt path/to/receipt.json
-./target/release/dxf-gate repair-batch path/to/in_dir --out-dir path/to/out_dir --receipt path/to/batch_receipt.json
-
-# Run standalone verification suites
-python3 ../../tests/test_dxf_profile_matrix.py
-python3 ../../tests/test_dxf_symbol_guard_and_repair.py
-python3 ../../tests/test_dxf_sieve_paths.py
-python3 ../../tests/test_cad_quarantine.py            # cad-quarantine: synthetic fixtures, Rust/Python parity, CP932 boundary (needs the release binary)
-python3 ../../tests/test_hostile_paths_and_parity.py   # hostile paths, exit precedence, Rust/Python parity (needs the release binary)
+```python
+(observed_mask & required_mask) == required_mask
 ```
 
-## Documentation
-- [Post-Quarantine CAD Repair & Release Specification (Stage 2)](docs/CAD_REPAIR_AND_RELEASE.md) | [Real-Corpus Replay Evidence (3,438 files, anonymized)](docs/evidence/REAL_CORPUS_REPLAY_SUMMARY.md)
-- [CAD Quarantine specification (Stage 1)](docs/CAD_QUARANTINE.md) | [日本語](docs/CAD_QUARANTINE.ja.md)
-- [Claims-to-Evidence Map](docs/CLAIMS_EVIDENCE_MAP.md) | [SHA-256 manifest](docs/SHA256SUMS.txt)
-- [Bilingual Normative Glossary](docs/BILINGUAL_NORMATIVE_GLOSSARY.md)
-- [Provenance and Verification Trail (EN)](docs/PROVENANCE_AND_AUDIT_TRAIL.md) | [来歴・検証記録 (JA)](docs/PROVENANCE_AND_AUDIT_TRAIL.ja.md)
+- Precedence is enforced deterministically: `13 (SECURITY_VIOLATION)` > `12 (ERROR)` > `0 (OPEN_READY)` > `11 (HOLD_MANUAL_REVIEW)` > `10 (REJECT)`.
+- **Python + Rust 4,096-State Parity**: Exhaustively cross-checked across all `4 formats x 1,024 states = 4,096` combinations (`13/13` Rust release tests + `10/10` Python tests, 0 mismatches, 0 warnings).
+- Reference architecture: [Containing 1B Local SLMs on Commodity Laptops: L3-Resident Bit Plumbing, Vulkan iGPU Offload, and Deterministic Valves (Dev.to)](https://dev.to/yamrail/containing-1b-local-slms-on-commodity-laptops-l3-resident-bit-plumbing-vulkan-igpu-offload-and-368).
+
+---
+
+## Real-World Corpus Replay & 100k Benchmark Evidence
+
+Anonymized aggregate verification across **3,438 real-world CAD files** (511.78 MB across DXF, SFC, P21, JWW — raw drawings are **not** distributed here):
+
+- **3,242 / 3,242 DXF Exact Python ↔ Rust Parity**: **0 mismatches** (`OPEN_READY = 2,978`, `REJECT = 264`; resolved from 248 → 95 → 0).
+- **Input SHA-256 Invariance**: **3,438 / 3,438 (100%)** unchanged in Python; **3,242 / 3,242 (100%)** unchanged in Rust.
+- **Rust DXF Throughput**: **`90.04 s` / 3,242 DXFs** (`36.01 files/s`, median `191.5 ms`, p99 `808.0 ms`, 8 threads).
+- **Full anonymized metrics**: [`repo_snapshot/docs/evidence/REAL_CORPUS_REPLAY_SUMMARY.md`](repo_snapshot/docs/evidence/REAL_CORPUS_REPLAY_SUMMARY.md) and [`repo_snapshot/docs/evidence/replay_aggregates.json`](repo_snapshot/docs/evidence/replay_aggregates.json).
+
+### 100,000-Record Release-Gate Benchmark (Rust, Clean Idle, 51 Rounds, 0 Mismatches)
+
+| Input Order | Evaluator | Median (µs) | p99 (µs) | Throughput (M rec/s) | Speedup (`BITMASK / IF`) |
+|---|---|---:|---:|---:|---:|
+| `sorted` | Naive `IF` | 174.6 | 309.0 | 572.74 | baseline |
+| `sorted` | `BITMASK_AND_EQ` | 325.3 | 526.0 | 307.41 | 0.54x |
+| **`shuffled`** | Naive `IF` | 546.4 | 698.4 | 183.02 | baseline |
+| **`shuffled`** | **`BITMASK_AND_EQ`** | **365.8** | **530.0** | **273.37** | **1.49x median / 1.32x p99** |
+
+- Order-dependence penalty (`shuffled / sorted`): Naive `IF` degrades **3.13x** (median), while `BITMASK_AND_EQ` remains nearly order-invariant (**1.12x** median, **1.01x** p99).
+- **Spillway, UPS & Beyond-p99 Boundary Caveat (Isolated Sandbox Harness — NOT Live Production SLA)**: The `273.37 M rec/s` (`p99 = 530.0 µs`, `N = 51` rounds) figure measures **only the in-memory 10-bit decision micro-gate**; end-to-end CAD file I/O + CP932/Decimal repair completion is bounded by **`36.01 files/s`** (`median = 191.5 ms`, `p99 = 808.0 ms`, `N = 3,242` DXFs). **Micro-gate admission does not equal end-to-end CAD repair completion.** Because CAD I/O + CP932/Decimal repair is **CPU/I/O-bound (`iGPU offload: NOT_APPLICABLE`)**, UPS protection applies strictly via `OVERLOAD_ADVISORY_SIGNAL` (`authority_effect: NONE`) + Little's-Law dynamic `Q_eff` single-node shedding (`0` TTL deaths, `0` DXF/JWW exit-code mismatches, JWW `exit 11` fail-closed preserved, `100%` accounting conservation in R004 replay across `3,438` anonymized profiles at [`Yamrail/ingridge-gen-os@f2c07e2f00ee`](https://github.com/Yamrail/ingridge-gen-os/commit/f2c07e2f00ee3a891b286592982bc808d492380b)).
+
+---
+
+## Quick Start & Verification
+
+```powershell
+# Run Stage 2 post-quarantine repair & release (non-destructive)
+python repo_snapshot/python/cad_repair_release.py <input_file> --out-dir repaired_out --format auto --json-out repaired_out/receipt.json
+
+# Run Rust tests + Python-Rust 4,096-state & DXF parity verification
+cargo test --manifest-path repo_snapshot/rust/dxf-gate/Cargo.toml --release --offline
+python -B -m unittest repo_snapshot/tests/test_cad_repair_release.py -v
+```
+
+### Snapshot Contents & Integrity
+- `drawing-validation-v0.3.0/`: Frozen `v0.3.0-docs.1` release archive (`docs/SHA256SUMS.txt`).
+- `repo_snapshot/`: Latest snapshot including Stage 2 repair/release, 0-mismatch DXF parity fixes, tests, sanitized replay evidence, and `repo_snapshot/SHA256SUMS_SNAPSHOT.txt`.
+- No prebuilt binaries (`*.exe`, `*.dll`, `*.so`, `*.dylib`, `*.pdb`), model weights (`*.gguf`), or real third-party drawings are distributed here.
+
+## Scope Limits
+- **No CAD geometric repair (幾何形状修復は対象外)**: This suite performs **only** non-destructive DXF symbol-table name repair and SFC/P21 free-comment removal; CAD geometry, coordinates, and dimensions are never edited (`Decimal delta == 0.0` strictly enforced).
+- JWW version 700 only; JWW files with hidden-layer text fail closed (`HOLD_MANUAL_REVIEW`, exit `11`) rather than undergoing lossy binary editing.
+- Out of scope: CAD geometric repair, interactive CAD authoring, replacing a licensed Professional Engineer, or replacing vendor security patches.
+
+---
+
+## 日本語要約（副次・非正本 / Japanese Secondary Summary）
+
+> 本節は英語版の副次的な参考訳です。英日間に齟齬がある場合は**英語（正本）が優先**されます。
+
+- **概要・正本**: DXF / JWW / SFC / P21 図面を対象とした防御専用・決定論的・非破壊 2 段階検疫・修復・リリース判定パイプライン（原本 SHA-256 100% 不変、`repaired_out/` へ原子出力）。正本リポジトリ: `Yamrail/Drawing-Validation` @ `6ebc13bde3d1cafa2a26ff8d618f489b4329ae08`。事前ビルド済みバイナリ（`*.exe`, `*.dll`, `*.so` 等）、モデル重み（`*.gguf`）、および実第三者図面は一切含みません。
+- **ガバナンス・権限境界**: `verdict: HOLD` | `authority_effect: NONE` | `canonical_effect: NONE` | `human_gate: HUMAN_ONLY` | `atg_theorem_claim: NOT_APPLICABLE` | 未解決ブロッカー（Ingridge OS / CIEP 層）: `BLOCKER-01..04 (OPEN)`。全自動ゲートは `authority_effect: NONE` であり、`HOLD_MANUAL_REVIEW`（exit `11`）の解除判断は厳格に **`HUMAN_ONLY`** です。
+- **ライセンス・境界隔離**: **`GNU AGPL-3.0-or-later`**（R015 でルート `LICENSE` ステージング済み、フロントマター `agpl-3.0`；`Apache-2.0` および `GPL-2.0-or-later` とのクロスリンクなし）。
+- **スコープ制限（Scope Limits）**:
+  - **CAD 幾何形状修復は対象外（No CAD geometric repair）**: 本スイートが実施するのは非破壊の DXF シンボルテーブル名修復および SFC/P21 フリーコメント除去のみであり、CAD の幾何形状・座標・寸法は一切変更しません（`Decimal delta == 0.0` を厳格強制）。
+  - **JWW バージョン制限**: JWW は version 700 のみ対象。隠しレイヤテキストを含む JWW は非可逆バイナリ編集を行わず Fail-Closed（`HOLD_MANUAL_REVIEW`, exit `11`）とします。
+  - **対象外事項**: CAD 幾何形状修復、対話型 CAD 編集、有資格技術者（Professional Engineer）の代替、ベンダーセキュリティパッチの代替。
+- **性能境界・ATG 非適用**: 10 ビット `BITMASK_AND_EQ` 判定表は古典的な分岐削減テーブル実装であり、**算術テンソル幾何学（ATG）の下界定理証明ではありません（`atg_theorem_claim: NOT_APPLICABLE`）**。マイクロゲート単体速度（`273.37 M rec/s`, `p99 = 530.0 µs`, `N=51`）と実 DXF I/O＋修復完了速度（`36.01 files/s`, `p99 = 808.0 ms`, `N=3,242`）は別指標であり、マイクロゲート通過は E2E 修復完了と同義ではありません。
+
+---
+
+## Author's Engineering Note (EN Primary / JA Secondary)
+
+- **EN**: Why we pushed this benchmark to fracture: This work was built to test where the system actually breaks under harsh, high-stakes burst workloads—not just how fast it looks in the elastic region. All stress-strain and fracture numbers reported here come from an isolated sandbox harness on a modest laptop CPU and are NOT live production SLAs. If this architecture looks useful for your domain, please take the zero-dependency Rust harness, run it on your own hardware (e.g., Xeon/EPYC servers), verify whether the same Elastic -> Yield -> Plastic -> Fail-Closed Fracture characteristics hold in your environment, and use it where it helps.
+- **JA**: 破断限界まで計測した理由（参考訳）：本検証は、平時の弾性域での速さを見せるためではなく、厳しい高責任用途の突発負荷において「どこでどう壊れるか」の限界を把握するために行った。ここに示す応力-ひずみ・破断データは隔離サンドボックス環境での実測値であり、本番SLAではない。もし現場の用途に使えそうであれば、ゼロ依存のRust計測ハーネスを自前の計算機（Xeon等）へ持ち込み、同様の「弾性→降伏→塑性→Fail-closed破断」特性が再現するか自前検証のうえ、役立つ範囲で活用してほしい。
